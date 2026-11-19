@@ -1,0 +1,39 @@
+// applications-app-service: el único módulo que conoce a todos los demás.
+// Arranca Spring Boot, registra los casos de uso como beans y deja que cada
+// adaptador aporte sus @Component. Aquí vive la configuración (application.yml).
+plugins {
+    id 'org.springframework.boot' version '3.3.5'
+    id 'io.spring.dependency-management' version '1.1.6'
+}
+
+dependencyManagement {
+    imports {
+        mavenBom "org.testcontainers:testcontainers-bom:1.20.3"
+    }
+}
+
+dependencies {
+    implementation project(':domain-model')
+    implementation project(':domain-usecase')
+    implementation project(':entry-points-reactive-web')
+    implementation project(':driven-adapters-r2dbc-repository')
+    implementation project(':driven-adapters-rabbitmq')
+    implementation project(':helpers-r2dbc-commons')
+
+    implementation 'org.springframework.boot:spring-boot-starter-webflux'
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+
+    // Flyway migra al arrancar sobre JDBC (R2DBC no sirve para DDL de Flyway).
+    // Toma V1 y V2 de r2dbc-repository y V3 de rabbitmq: todas en classpath:db/migration.
+    implementation 'org.flywaydb:flyway-core'
+    implementation 'org.flywaydb:flyway-database-postgresql'
+    runtimeOnly    'org.postgresql:postgresql'
+    runtimeOnly    'org.postgresql:r2dbc-postgresql'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.springframework.boot:spring-boot-testcontainers'
+    testImplementation 'org.testcontainers:junit-jupiter'
+    testImplementation 'org.testcontainers:postgresql'
+    testImplementation 'org.testcontainers:rabbitmq'
+    testImplementation 'org.springframework.boot:spring-boot-starter-amqp'
+}

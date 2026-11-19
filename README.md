@@ -25,7 +25,7 @@ infraestructure/
     rabbitmq/                  # Eventos vía Transactional Outbox (migración V3) + relay a RabbitMQ.
     security/                  # Resource server que valida el JWT de Keycloak (próximo paso).
   helpers/r2dbc-commons/       # AdapterOperations reactivo.
-applications/app-service/      # Arranque + wiring (próximo paso).
+applications/app-service/      # Arranque, wiring de casos de uso y configuración (application.yml).
 ```
 
 ## Eventos publicados
@@ -52,6 +52,23 @@ Configuración:
 
 **Regla de oro:** las dependencias apuntan siempre hacia adentro (hacia el dominio).
 
+## Correr el servicio
+
+```bash
+# Infraestructura local: PostgreSQL 16 y RabbitMQ (consola en http://localhost:15672, guest/guest)
+docker compose up -d
+
+# Arranca en http://localhost:8080; Flyway aplica V1..V3 al iniciar
+./gradlew :applications-app-service:bootRun
+
+# Salud
+curl http://localhost:8080/actuator/health
+```
+
+Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), `DB_NAME`,
+`DB_USER` y `DB_PASSWORD` (catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672),
+`RABBIT_USER` y `RABBIT_PASSWORD` (guest), `SERVER_PORT` (8080).
+
 ## Comandos
 
 ```bash
@@ -72,4 +89,5 @@ Configuración:
 - [x] Casos de uso (`AgentUseCase`, `PlanUseCase`).
 - [x] Adaptadores: REST, R2DBC, RabbitMQ (Outbox).
 - [ ] Seguridad (JWT de Keycloak).
-- [ ] app-service: arranque, wiring y transacciones (el Outbox necesita la transacción para ser atómico).
+- [x] app-service: arranque, wiring, configuración y docker-compose (prueba de humo HTTP → outbox → RabbitMQ).
+- [ ] Transacciones (el Outbox necesita la transacción para ser atómico) y concurrencia (`@Version`, `SKIP LOCKED`).

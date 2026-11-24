@@ -3,7 +3,7 @@
 Primer microservicio del backend SaaS de Trianova AI. Responde a una sola pregunta:
 **¿qué vende Trianova y a qué precio?** (agentes, planes, precios y features).
 
-Construido con **arquitectura hexagonal** (estructura del scaffold de SURA), **Spring WebFlux**
+Construido con **arquitectura hexagonal** (estructura multi-módulo por capas), **Spring WebFlux**
 y **Java 21**. La especificación técnica completa está en
 `../Catalog-Service-Especificacion-Tecnica.pdf`.
 

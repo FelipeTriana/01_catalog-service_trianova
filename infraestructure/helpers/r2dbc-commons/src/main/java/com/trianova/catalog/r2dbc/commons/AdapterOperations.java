@@ -10,7 +10,7 @@ import java.util.function.Function;
 /**
  * Base reactiva reutilizable para los adaptadores R2DBC. Centraliza el mapeo
  * entidad de dominio &lt;-&gt; entidad de datos y las operaciones comunes, igual que
- * el AdapterOperations del scaffold de SURA, pero 100% no bloqueante (sin boundedElastic).
+ * el patrón AdapterOperations clásico, pero 100% no bloqueante (sin boundedElastic).
  *
  * @param <E> entidad de dominio
  * @param <D> entidad de datos (tabla)

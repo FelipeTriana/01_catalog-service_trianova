@@ -6,7 +6,7 @@ plugins {
 rootProject.name = 'catalog-service'
 
 // Auto-descubre cada módulo por su build.gradle y lo nombra <carpeta-padre>-<carpeta>.
-// (misma lógica del scaffold de SURA, para mantener la estructura multi-módulo)
+// (así se mantiene la estructura multi-módulo sin registrar cada módulo a mano)
 FileTree buildFiles = fileTree(rootDir) {
     List excludes = gradle.startParameter.projectProperties.get("excludeProjects")?.split(",")
     include '**/*.gradle'

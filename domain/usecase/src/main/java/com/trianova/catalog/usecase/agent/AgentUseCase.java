@@ -98,9 +98,14 @@ public class AgentUseCase {
      * público, así que ningún cliente pudo suscribirse a ellos. Borrar los planes,
      * borrar el agente y emitir un DELETED por cada plan (los consumidores recibieron
      * su CREATED) corre en una sola transacción: si algo falla, no se borra nada.
+     *
+     * Bloquea el agente antes de borrar sus planes para respetar el mismo orden que
+     * archivePlan (agente, después planes). Con órdenes cruzados, los dos podrían
+     * esperarse mutuamente (deadlock).
      */
     public Mono<Void> deleteAgent(String id) {
-        return transactions.inTransaction(findExisting(id)
+        return transactions.inTransaction(agentGateway.findByIdForUpdate(id)
+                .switchIfEmpty(Mono.error(BusinessException.Type.AGENT_NOT_FOUND.defer()))
                 .filter(Agent::isDeletable)
                 .switchIfEmpty(Mono.error(BusinessException.Type.CANNOT_DELETE_NON_DRAFT.defer()))
                 .flatMap(agent -> planGateway.findByAgentId(id).collectList())
@@ -118,15 +123,20 @@ public class AgentUseCase {
     /**
      * Valida primero el estado (la transición lanza INVALID_STATE_TRANSITION) y
      * después la invariante "un agente publicado tiene al menos un plan publicado".
+     *
+     * Corre en una transacción y bloquea el agente antes de contar sus planes, igual
+     * que archivePlan (bitácora, entrada 27): así no se puede publicar el agente
+     * mientras otro administrador archiva su último plan publicado.
      */
     private Mono<Agent> transitionRequiringPublishedPlan(String id, UnaryOperator<Agent> transition) {
-        return findExisting(id)
+        return transactions.inTransaction(agentGateway.findByIdForUpdate(id)
+                .switchIfEmpty(Mono.error(BusinessException.Type.AGENT_NOT_FOUND.defer()))
                 .map(transition)
                 .flatMap(next -> planGateway.findPublishedByAgentId(id)
                         .hasElements()
                         .flatMap(hasPublishedPlan -> Boolean.TRUE.equals(hasPublishedPlan)
                                 ? agentGateway.save(next)
-                                : Mono.<Agent>error(BusinessException.Type.AGENT_HAS_NO_PUBLISHED_PLAN.defer())));
+                                : Mono.<Agent>error(BusinessException.Type.AGENT_HAS_NO_PUBLISHED_PLAN.defer()))));
     }
 
     private Mono<Agent> findExisting(String id) {

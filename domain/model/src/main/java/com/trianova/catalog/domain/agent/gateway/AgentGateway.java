@@ -13,6 +13,14 @@ public interface AgentGateway {
 
     Mono<Agent> findById(String id);
 
+    /**
+     * Igual que findById, pero bloquea el agente hasta que termine la transacción
+     * actual. Toda operación que valida "un agente publicado conserva un plan
+     * publicado" toma primero este bloqueo, así esas validaciones corren una tras otra
+     * por agente en lugar de solaparse. Solo tiene efecto dentro de una transacción.
+     */
+    Mono<Agent> findByIdForUpdate(String id);
+
     Mono<Agent> findBySlug(String slug);
 
     Flux<Agent> findByStatus(PublicationStatus status);

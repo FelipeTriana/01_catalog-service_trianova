@@ -32,6 +32,7 @@
 24. [Transactional Outbox: publicar eventos sin perderlos](#24-transactional-outbox-publicar-eventos-sin-perderlos)
 25. [Atomicidad con `TransactionalOperator`: el cambio y su evento, todo o nada](#25-atomicidad-con-transactionaloperator-el-cambio-y-su-evento-todo-o-nada)
 26. [Actualización perdida: bloqueo optimista con `@Version`, ETag e `If-Match`](#26-actualización-perdida-bloqueo-optimista-con-version-etag-e-if-match)
+27. [Invariante entre filas: *write skew* y `SELECT ... FOR UPDATE`](#27-invariante-entre-filas-write-skew-y-select--for-update)
 
 ---
 
@@ -933,3 +934,158 @@ bloqueada los minutos que un administrador pasa editando un formulario.
   versión nueva sería volver a pisar el cambio.
 - *¿Cuándo conviene el bloqueo pesimista?* Cuando los choques son frecuentes y la
   operación es corta, y reintentar sale más caro que esperar.
+
+---
+
+## 27. Invariante entre filas: *write skew* y `SELECT ... FOR UPDATE`
+
+**Bug reproducido:** un agente publicado tiene dos planes publicados. La regla (entrada
+23) dice que un agente publicado debe conservar al menos uno, así que archivar el
+último devuelve 409 `AGENT_HAS_NO_PUBLISHED_PLAN`. De a uno funciona. Pero si dos
+administradores archivan **cada uno un plan distinto al mismo tiempo**:
+
+```
+A: ¿le queda otro plan publicado al agente?  -> sí, el plan 2   -> archiva el plan 1
+B: ¿le queda otro plan publicado al agente?  -> sí, el plan 1   -> archiva el plan 2
+   (B pregunta antes de que A confirme, así que todavía ve el plan 1 publicado)
+Resultado: los dos reciben 200 y el agente queda publicado con 0 planes.
+```
+
+Cada uno validó bien, pero con un dato que dejó de ser cierto un instante después.
+Esto se llama **write skew**: dos transacciones leen el mismo conjunto, cada una
+escribe una fila **distinta**, y la combinación de las dos rompe una regla que cada
+una por separado respetaba.
+
+**Por qué no alcanzaba con lo que ya teníamos:**
+
+- **La transacción (entrada 25)** hace que cada archivado sea atómico, pero no aísla
+  uno del otro. Con `READ COMMITTED`, el nivel por defecto de PostgreSQL, cada
+  sentencia ve solo lo confirmado, y el archivado de A todavía no lo está.
+- **`@Version` (entrada 26)** detecta choques sobre **la misma fila**. Acá A modifica
+  el plan 1 y B el plan 2: no hay nada que comparar.
+
+El mismo hueco existía desde el otro lado: publicar el agente (que cuenta sus planes
+publicados) mientras otro administrador archiva su único plan publicado (que ve al
+agente todavía en borrador). Además, `publishAgent` y `restoreAgent` ni siquiera
+corrían en una transacción.
+
+**Cómo se reproduce:** a mano, con un trigger de PostgreSQL que demora 5 segundos cada
+archivado y dos pestañas de Postman. En automático, en `PublishedPlanInvariantRaceIT`,
+con la misma técnica: un trigger con `pg_sleep(1.5)` limitado al agente del test, la
+primera request sale, 300 ms después la segunda, y se verifica que una responda 200 y
+la otra 409.
+
+```sql
+CREATE FUNCTION slow_archive() RETURNS trigger AS $$
+BEGIN
+  IF NEW.status = 'ARCHIVED' THEN PERFORM pg_sleep(5); END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+CREATE TRIGGER slow_archive BEFORE UPDATE ON plans FOR EACH ROW EXECUTE FUNCTION slow_archive();
+```
+
+Sin la demora, la ventana dura milisegundos y el bug aparece "a veces" en producción,
+nunca cuando uno lo busca. Ensanchar la ventana a propósito es la forma de convertir
+una carrera en un test que falla siempre.
+
+**Solución: bloqueo pesimista sobre la fila del agente.** Toda operación que valida la
+regla bloquea primero la fila del agente con `SELECT ... FOR UPDATE`. El bloqueo dura
+hasta el fin de la transacción, así que la segunda operación **espera** en ese punto y,
+cuando sigue, cuenta los planes viendo ya lo que confirmó la primera:
+
+```
+A: SELECT * FROM agents WHERE id = ? FOR UPDATE   -> obtiene el bloqueo
+B: SELECT * FROM agents WHERE id = ? FOR UPDATE   -> espera...
+A: cuenta planes (2), archiva el plan 1, COMMIT   -> libera el bloqueo
+B: ...sigue; cuenta planes (1, solo el suyo)      -> 409 AGENT_HAS_NO_PUBLISHED_PLAN
+```
+
+```java
+// Puerto (dominio): la intención, no el SQL
+Mono<Agent> findByIdForUpdate(String id);
+
+// Repositorio Spring Data (adaptador R2DBC)
+@Query("SELECT * FROM agents WHERE id = :id FOR UPDATE")
+Mono<AgentData> findByIdForUpdate(String id);
+
+// PlanUseCase.archivePlan, dentro de inTransaction
+agentGateway.findByIdForUpdate(plan.getAgentId())
+        .filter(Agent::isPublished)
+        .flatMap(agent -> planGateway.findPublishedByAgentId(agent.getId())
+                .any(other -> !other.getId().equals(plan.getId())))
+        .defaultIfEmpty(true);
+
+// AgentUseCase.publishAgent y restoreAgent: ahora en transacción y con el mismo bloqueo
+transactions.inTransaction(agentGateway.findByIdForUpdate(id)
+        .map(transition)
+        .flatMap(next -> /* cuenta planes publicados y guarda o rechaza */));
+```
+
+**Decisiones:**
+
+- **Bloquear el agente y no los planes.** La regla es *del agente*: su fila es el
+  único punto por el que pasan todas las operaciones que la afectan. Bloquear los
+  planes publicados no serviría para `publishAgent`: si alguien está archivando el
+  último, no hay una fila "que falta" para bloquear.
+- **Solo dentro de una transacción.** Fuera de una, el bloqueo se libera al terminar
+  la sentencia y no protege nada. Por eso `publishAgent` y `restoreAgent` pasaron a
+  `inTransaction`.
+- **Un método aparte en el puerto.** `findById` sigue sin bloquear: las lecturas del
+  catálogo no deben hacer esperar a nadie. Solo los caminos que validan la regla usan
+  `findByIdForUpdate`.
+- **Las operaciones que solo suman planes publicados** (`publishPlan`, `restorePlan`)
+  no bloquean: no pueden romper la regla.
+- **Deadlocks: siempre el mismo orden.** Un deadlock aparece cuando A tiene la fila 1
+  y espera la 2 mientras B tiene la 2 y espera la 1. Al agregar el bloqueo apareció
+  uno: `archivePlan` bloquea el agente y después modifica el plan, pero `deleteAgent`
+  borraba los planes primero y el agente después. Con los dos a la vez, cada uno
+  esperaría al otro; PostgreSQL lo detecta y aborta uno con error. Por eso
+  `deleteAgent` también bloquea el agente antes de tocar los planes: todos los caminos
+  van en el orden **agente, después planes**.
+- **Volver a leer después del bloqueo.** La primera versión del fix leía el plan, esperaba
+  el bloqueo y guardaba **la copia leída antes de esperar**. Si mientras tanto
+  `deleteAgent` había borrado el agente y sus planes, el `save` no encontraba la fila y
+  la insertaba de nuevo: un plan archivado resucitado, sin agente. El bloqueo hacía que
+  ese hueco, antes de milisegundos, se diera **siempre** que las dos operaciones se
+  cruzaban. Ahora `archivePlan` vuelve a leer el plan después del bloqueo; si ya no
+  existe, responde 404 `PLAN_NOT_FOUND`. Regla general: **todo lo que se decide con el
+  bloqueo tomado se lee con el bloqueo tomado**.
+
+**Alternativas que descartamos:**
+
+| Alternativa | Por qué no |
+|---|---|
+| Aislamiento `SERIALIZABLE` | Detecta el *write skew*, pero aborta transacciones con error de serialización y obliga a reintentar todas las operaciones. Es más caro y más difícil de razonar. |
+| Constraint o trigger en la base | La regla cruza dos tablas: no se expresa con un `CHECK`. Un trigger la movería fuera del dominio. |
+| Columna contador en `agents` (`published_plans`) | Convierte el *write skew* en un choque sobre la misma fila (`@Version` lo detectaría), pero obliga a mantener un dato duplicado sincronizado. |
+| `pg_advisory_xact_lock` | Funciona, pero es un bloqueo "invisible" que no está atado a ninguna fila. `FOR UPDATE` se entiende leyendo la consulta. |
+| `FOR NO KEY UPDATE` | Es más fino: no bloquea a quien solo necesita la clave de la fila (por ejemplo, una FK que la referencia). `plans` no tiene FK hacia `agents` (entrada 11), así que acá no hay diferencia práctica y `FOR UPDATE` es el que todos reconocen. |
+
+**Preguntas de entrevista:**
+
+- *¿Qué es write skew?* Dos transacciones leen datos que se solapan, cada una escribe
+  una fila distinta, y juntas violan una regla que ninguna violó por separado. No es
+  una actualización perdida: nadie pisa a nadie.
+- *¿Por qué no lo detecta el bloqueo optimista?* `@Version` compara la versión de la
+  fila que se escribe. Si cada transacción escribe una fila distinta, ninguna versión
+  cambió por debajo.
+- *¿Qué hace `SELECT ... FOR UPDATE`?* Bloquea las filas leídas hasta el fin de la
+  transacción. Otra transacción que intente bloquear o modificar esas filas espera. Las
+  lecturas comunes (`SELECT` sin `FOR UPDATE`) no esperan.
+- *¿Qué nivel de aislamiento usa PostgreSQL por defecto y qué permite?* `READ
+  COMMITTED`: cada sentencia ve lo confirmado antes de empezar. Permite lecturas no
+  repetibles, fantasmas y *write skew*. `REPEATABLE READ` en PostgreSQL evita los dos
+  primeros pero no el *write skew*; `SERIALIZABLE` sí.
+- *¿Cómo testeás una condición de carrera sin que el test sea frágil?* Ensanchando la
+  ventana a propósito (un trigger con `pg_sleep`, un latch en el código) para que la
+  intercalación peligrosa ocurra siempre, en vez de lanzar mil hilos y esperar suerte.
+- *¿Cómo evitás deadlocks con bloqueos pesimistas?* Bloqueando siempre en el mismo
+  orden y lo antes posible dentro de la transacción, y manteniendo las transacciones
+  cortas.
+- *¿Un `SELECT ... FOR UPDATE` bloquea el hilo en una app reactiva?* No. La espera ocurre
+  en PostgreSQL; el driver R2DBC no bloquea y el event loop sigue atendiendo otras
+  requests. Lo que sí queda tomado mientras se espera es una **conexión del pool**, y con
+  muchas esperas simultáneas el pool se puede agotar (`lock_timeout` pone un tope).
+- *¿Qué pasa con lo que leíste antes de tomar el bloqueo?* Puede estar viejo: otra
+  transacción pudo cambiarlo mientras esperabas. Lo que se usa para decidir o guardar se
+  vuelve a leer con el bloqueo tomado.

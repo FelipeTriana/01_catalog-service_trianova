@@ -33,6 +33,11 @@ public class AgentRepositoryAdapter
     }
 
     @Override
+    public Mono<Agent> findByIdForUpdate(String id) {
+        return mapOne(repository.findByIdForUpdate(id));
+    }
+
+    @Override
     public Mono<Agent> findBySlug(String slug) {
         return mapOne(repository.findBySlug(slug));
     }

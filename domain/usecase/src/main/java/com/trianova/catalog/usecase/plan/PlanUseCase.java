@@ -98,16 +98,25 @@ public class PlanUseCase {
      * PUBLISHED -> ARCHIVED. Si el agente está publicado, el plan no puede ser su
      * último plan publicado: el agente quedaría en el catálogo sin nada que vender.
      * Primero se valida la transición del plan y después la invariante.
+     *
+     * Bloquea el agente (bitácora, entrada 27) y vuelve a leer el plan después del
+     * bloqueo: mientras esperaba, otra transacción pudo cambiarlo o borrarlo (por
+     * ejemplo deleteAgent). Guardar la copia leída antes de esperar lo resucitaría.
      */
     public Mono<Plan> archivePlan(String id) {
         return transactions.inTransaction(findExisting(id)
-                .flatMap(plan -> {
-                    Plan archived = plan.archive();
-                    return agentKeepsAPublishedPlanWithout(plan)
-                            .flatMap(keeps -> Boolean.TRUE.equals(keeps)
-                                    ? saveAndEmit(archived, ChangeType.ARCHIVED)
-                                    : Mono.<Plan>error(BusinessException.Type.AGENT_HAS_NO_PUBLISHED_PLAN.defer()));
-                }));
+                .map(Plan::archive)
+                .flatMap(seen -> agentGateway.findByIdForUpdate(seen.getAgentId())
+                        .map(Agent::isPublished)
+                        .defaultIfEmpty(false))
+                .flatMap(agentPublished -> findExisting(id)
+                        .flatMap(plan -> {
+                            Plan archived = plan.archive();
+                            return keepsAPublishedPlanWithout(plan, agentPublished)
+                                    .flatMap(keeps -> Boolean.TRUE.equals(keeps)
+                                            ? saveAndEmit(archived, ChangeType.ARCHIVED)
+                                            : Mono.<Plan>error(BusinessException.Type.AGENT_HAS_NO_PUBLISHED_PLAN.defer()));
+                        })));
     }
 
     /** ARCHIVED -> PUBLISHED. Suma un plan publicado, así que no puede romper la invariante. */
@@ -139,13 +148,18 @@ public class PlanUseCase {
     /**
      * true si archivar el plan deja la invariante intacta: el agente no está
      * publicado (o no existe), o tiene otro plan publicado además de este.
+     *
+     * Se llama con el agente ya bloqueado (bitácora, entrada 27): sin el bloqueo, dos
+     * archivados simultáneos de planes distintos ven cada uno al otro todavía publicado
+     * y los dos pasan. Con él, el segundo espera y cuenta los planes después de que el
+     * primero confirmó.
      */
-    private Mono<Boolean> agentKeepsAPublishedPlanWithout(Plan plan) {
-        return agentGateway.findById(plan.getAgentId())
-                .filter(Agent::isPublished)
-                .flatMap(agent -> planGateway.findPublishedByAgentId(agent.getId())
-                        .any(other -> !other.getId().equals(plan.getId())))
-                .defaultIfEmpty(true);
+    private Mono<Boolean> keepsAPublishedPlanWithout(Plan plan, boolean agentPublished) {
+        if (!agentPublished) {
+            return Mono.just(true);
+        }
+        return planGateway.findPublishedByAgentId(plan.getAgentId())
+                .any(other -> !other.getId().equals(plan.getId()));
     }
 
     private Mono<Plan> findExisting(String id) {

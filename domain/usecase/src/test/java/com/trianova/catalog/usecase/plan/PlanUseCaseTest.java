@@ -220,7 +220,7 @@ class PlanUseCaseTest {
     @Test
     void archivePlanSucceedsWhenPublishedAgentKeepsAnotherPublishedPlan() {
         when(planGateway.findById("p1")).thenReturn(Mono.just(publishedPlan("p1")));
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.PUBLISHED)));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.PUBLISHED)));
         when(planGateway.findPublishedByAgentId("a1"))
                 .thenReturn(Flux.just(publishedPlan("p1"), publishedPlan("p2")));
         when(planGateway.save(any(Plan.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
@@ -233,7 +233,7 @@ class PlanUseCaseTest {
     @Test
     void archivePlanFailsWhenItIsTheLastPublishedPlanOfAPublishedAgent() {
         when(planGateway.findById("p1")).thenReturn(Mono.just(publishedPlan("p1")));
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.PUBLISHED)));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.PUBLISHED)));
         when(planGateway.findPublishedByAgentId("a1")).thenReturn(Flux.just(publishedPlan("p1")));
 
         StepVerifier.create(useCase.archivePlan("p1"))
@@ -244,9 +244,22 @@ class PlanUseCaseTest {
     }
 
     @Test
+    void archivePlanFailsWithNotFoundWhenThePlanWasDeletedWhileWaitingForTheLock() {
+        when(planGateway.findById("p1")).thenReturn(Mono.just(publishedPlan("p1"))).thenReturn(Mono.empty());
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.empty());
+
+        StepVerifier.create(useCase.archivePlan("p1"))
+                .expectErrorMatches(e -> isError(e, BusinessException.Type.PLAN_NOT_FOUND))
+                .verify();
+
+        verify(planGateway, never()).save(any());
+        verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
     void archiveLastPlanIsAllowedWhenAgentIsNotPublished() {
         when(planGateway.findById("p1")).thenReturn(Mono.just(publishedPlan("p1")));
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.DRAFT)));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.DRAFT)));
         when(planGateway.save(any(Plan.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
         StepVerifier.create(useCase.archivePlan("p1"))
@@ -371,7 +384,7 @@ class PlanUseCaseTest {
     @Test
     void archivePlanEmitsArchived() {
         when(planGateway.findById("p1")).thenReturn(Mono.just(draftPlanWithPrice().publish()));
-        when(agentGateway.findById("a1")).thenReturn(Mono.empty());
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.empty());
         saveEchoesItsArgument();
 
         StepVerifier.create(useCase.archivePlan("p1")).expectNextCount(1).verifyComplete();

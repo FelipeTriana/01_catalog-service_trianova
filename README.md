@@ -64,6 +64,12 @@ reemplazan el recurso completo, así que exigen devolverla en `If-Match`:
 | Versión vieja (alguien guardó antes) | 409 `CONCURRENT_MODIFICATION`: recargar con `GET /api/v1/admin/plans/{id}` o `GET /api/v1/admin/agents/{id}` |
 | Versión vigente | 200 con el `ETag` nuevo |
 
+La regla "un agente publicado conserva al menos un plan publicado" también se respeta
+con administradores simultáneos: archivar un plan, publicar o restaurar un agente
+bloquean la fila del agente (`SELECT ... FOR UPDATE`) antes de validarla. Si dos
+archivan a la vez los dos últimos planes publicados, uno recibe 200 y el otro 409
+`AGENT_HAS_NO_PUBLISHED_PLAN`.
+
 ## Correr el servicio
 
 ```bash
@@ -104,4 +110,5 @@ Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [x] app-service: arranque, wiring, configuración y docker-compose (prueba de humo HTTP → outbox → RabbitMQ).
 - [x] Transacciones: cada cambio y su evento en el outbox se confirman o se revierten juntos.
 - [x] Concurrencia: bloqueo optimista con `@Version` e `If-Match` (sin actualizaciones perdidas).
-- [ ] Concurrencia: bloqueo al archivar planes y `SKIP LOCKED` en el relay.
+- [x] Concurrencia: bloqueo pesimista del agente al validar sus planes publicados (sin *write skew*).
+- [ ] Concurrencia: `SKIP LOCKED` en el relay.

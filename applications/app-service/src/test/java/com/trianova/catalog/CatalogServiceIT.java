@@ -10,15 +10,7 @@ import org.springframework.amqp.core.Queue;
 import org.springframework.amqp.core.TopicExchange;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.web.reactive.server.WebTestClient;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.containers.RabbitMQContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -27,39 +19,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 /**
- * Prueba de humo del servicio completo: arranca la aplicación real (Flyway, R2DBC,
- * casos de uso, web y relay) contra PostgreSQL y RabbitMQ reales, y recorre
- * HTTP -> base de datos -> outbox -> exchange. Se SALTA sin Docker.
+ * Prueba de humo del servicio completo: recorre HTTP -> base de datos -> outbox -> exchange.
  */
-@Testcontainers(disabledWithoutDocker = true)
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class CatalogServiceIT {
+class CatalogServiceIT extends AbstractServiceIT {
 
     private static final String QUEUE = "test.catalog.events";
+    private static final long RECEIVE_TIMEOUT_MS = 10_000;
 
-    @Container
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
-    @Container
-    static final RabbitMQContainer RABBIT = new RabbitMQContainer("rabbitmq:3.13-alpine");
-
-    @DynamicPropertySource
-    static void infrastructure(DynamicPropertyRegistry registry) {
-        String hostPort = POSTGRES.getHost() + ":" + POSTGRES.getFirstMappedPort() + "/" + POSTGRES.getDatabaseName();
-        registry.add("spring.r2dbc.url", () -> "r2dbc:postgresql://" + hostPort);
-        registry.add("spring.r2dbc.username", POSTGRES::getUsername);
-        registry.add("spring.r2dbc.password", POSTGRES::getPassword);
-        registry.add("spring.flyway.url", POSTGRES::getJdbcUrl);
-        registry.add("spring.flyway.user", POSTGRES::getUsername);
-        registry.add("spring.flyway.password", POSTGRES::getPassword);
-        registry.add("spring.rabbitmq.host", RABBIT::getHost);
-        registry.add("spring.rabbitmq.port", RABBIT::getAmqpPort);
-        registry.add("spring.rabbitmq.username", RABBIT::getAdminUsername);
-        registry.add("spring.rabbitmq.password", RABBIT::getAdminPassword);
-        registry.add("app.events.relay.interval", () -> "200ms");
-    }
-
-    @Autowired
-    WebTestClient client;
     @Autowired
     RabbitTemplate rabbitTemplate;
     @Autowired
@@ -83,14 +49,7 @@ class CatalogServiceIT {
         admin.declareBinding(BindingBuilder.bind(queue).to(eventsExchange).with("catalog.#"));
         admin.purgeQueue(QUEUE, false);
 
-        String agentId = client.post().uri("/api/v1/admin/agents")
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(Map.of("slug", "smoke-agent", "name", "Smoke Agent"))
-                .exchange()
-                .expectStatus().isCreated()
-                .expectBody(JsonNode.class).returnResult().getResponseBody()
-                .get("id").asText();
-
+        String agentId = createAgent("smoke-agent");
         String planId = client.post().uri("/api/v1/admin/agents/{id}/plans", agentId)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(Map.of("name", "Pro"))
@@ -99,12 +58,28 @@ class CatalogServiceIT {
                 .expectBody(JsonNode.class).returnResult().getResponseBody()
                 .get("id").asText();
 
-        Message received = rabbitTemplate.receive(QUEUE, 10_000);
+        // Otras clases comparten el broker: se descartan los eventos que no son de este plan.
+        Message received = receiveEventOf(planId);
         assertNotNull(received, "the relay never delivered the event");
         JsonNode event = mapper.readTree(new String(received.getBody(), StandardCharsets.UTF_8));
         assertEquals("catalog.plan.changed", received.getMessageProperties().getReceivedRoutingKey());
-        assertEquals(planId, event.get("planId").asText());
         assertEquals(agentId, event.get("agentId").asText());
         assertEquals("CREATED", event.get("changeType").asText());
+    }
+
+    private Message receiveEventOf(String planId) throws Exception {
+        long deadline = System.currentTimeMillis() + RECEIVE_TIMEOUT_MS;
+        while (System.currentTimeMillis() < deadline) {
+            // Nunca un timeout negativo: en Spring AMQP eso significa esperar para siempre.
+            Message message = rabbitTemplate.receive(QUEUE, Math.max(1, deadline - System.currentTimeMillis()));
+            if (message == null) {
+                return null;
+            }
+            JsonNode event = mapper.readTree(new String(message.getBody(), StandardCharsets.UTF_8));
+            if (planId.equals(event.path("planId").asText())) {
+                return message;
+            }
+        }
+        return null;
     }
 }

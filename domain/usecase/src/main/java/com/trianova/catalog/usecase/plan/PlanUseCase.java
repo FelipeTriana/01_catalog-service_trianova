@@ -5,6 +5,7 @@ import com.trianova.catalog.domain.agent.gateway.AgentGateway;
 import com.trianova.catalog.domain.common.PublicationStatus;
 import com.trianova.catalog.domain.common.event.EventPublisher;
 import com.trianova.catalog.domain.common.ex.BusinessException;
+import com.trianova.catalog.domain.common.gateway.TransactionalGateway;
 import com.trianova.catalog.domain.plan.Plan;
 import com.trianova.catalog.domain.plan.Price;
 import com.trianova.catalog.domain.plan.event.PlanChanged;
@@ -21,8 +22,9 @@ import java.util.UUID;
  * Casos de uso de planes. Cada operación que cambia un plan lo persiste y luego
  * emite su evento (catalog.plan.changed o catalog.price.updated) por el EventPublisher.
  *
- * Nota de consistencia: guardar y emitir son dos escrituras. Hasta que el app-service
- * aporte la transacción, un fallo entre ambas deja el cambio sin evento.
+ * Consistencia: guardar el plan y escribir su evento en el outbox son dos escrituras.
+ * Por eso cada operación de escritura corre completa dentro de inTransaction: si
+ * falla el evento, también se revierte el cambio del plan.
  */
 @RequiredArgsConstructor
 public class PlanUseCase {
@@ -30,6 +32,7 @@ public class PlanUseCase {
     private final PlanGateway planGateway;
     private final AgentGateway agentGateway;
     private final EventPublisher eventPublisher;
+    private final TransactionalGateway transactions;
 
     /**
      * Catálogo público: acepta id o slug y solo responde si el agente está publicado
@@ -45,17 +48,17 @@ public class PlanUseCase {
     }
 
     public Mono<Plan> createPlan(Plan plan) {
-        return agentGateway.findById(plan.getAgentId())
+        return transactions.inTransaction(agentGateway.findById(plan.getAgentId())
                 .switchIfEmpty(Mono.error(BusinessException.Type.AGENT_NOT_FOUND.defer()))
                 .flatMap(agent -> saveAndEmit(plan.toBuilder()
                         .id(UUID.randomUUID().toString())
                         .status(PublicationStatus.DRAFT)
                         .createdAt(Instant.now())
-                        .build(), ChangeType.CREATED));
+                        .build(), ChangeType.CREATED)));
     }
 
     public Mono<Plan> updatePlan(String id, Plan data) {
-        return findExisting(id)
+        return transactions.inTransaction(findExisting(id)
                 .flatMap(existing -> saveAndEmit(existing.toBuilder()
                         .name(data.getName())
                         .description(data.getDescription())
@@ -63,21 +66,21 @@ public class PlanUseCase {
                         .clearFeatures()
                         .features(data.getFeatures())
                         .updatedAt(Instant.now())
-                        .build(), ChangeType.UPDATED));
+                        .build(), ChangeType.UPDATED)));
     }
 
     /** Cambia el precio del ciclo indicado y emite catalog.price.updated con el monto anterior y el nuevo. */
     public Mono<Plan> changePrice(String planId, Price newPrice) {
-        return findExisting(planId)
+        return transactions.inTransaction(findExisting(planId)
                 .flatMap(before -> planGateway.save(before.changePrice(newPrice))
                         .flatMap(saved -> eventPublisher.publish(PriceUpdated.of(before, newPrice))
-                                .thenReturn(saved)));
+                                .thenReturn(saved))));
     }
 
     public Mono<Plan> publishPlan(String id) {
-        return findExisting(id)
+        return transactions.inTransaction(findExisting(id)
                 .map(Plan::publish)
-                .flatMap(plan -> saveAndEmit(plan, ChangeType.PUBLISHED));
+                .flatMap(plan -> saveAndEmit(plan, ChangeType.PUBLISHED)));
     }
 
     /**
@@ -86,21 +89,21 @@ public class PlanUseCase {
      * Primero se valida la transición del plan y después la invariante.
      */
     public Mono<Plan> archivePlan(String id) {
-        return findExisting(id)
+        return transactions.inTransaction(findExisting(id)
                 .flatMap(plan -> {
                     Plan archived = plan.archive();
                     return agentKeepsAPublishedPlanWithout(plan)
                             .flatMap(keeps -> Boolean.TRUE.equals(keeps)
                                     ? saveAndEmit(archived, ChangeType.ARCHIVED)
                                     : Mono.<Plan>error(BusinessException.Type.AGENT_HAS_NO_PUBLISHED_PLAN.defer()));
-                });
+                }));
     }
 
     /** ARCHIVED -> PUBLISHED. Suma un plan publicado, así que no puede romper la invariante. */
     public Mono<Plan> restorePlan(String id) {
-        return findExisting(id)
+        return transactions.inTransaction(findExisting(id)
                 .map(Plan::restore)
-                .flatMap(plan -> saveAndEmit(plan, ChangeType.RESTORED));
+                .flatMap(plan -> saveAndEmit(plan, ChangeType.RESTORED)));
     }
 
     /**
@@ -108,14 +111,14 @@ public class PlanUseCase {
      * agente, así que borrarlo nunca la rompe. Precios y features caen en cascada.
      */
     public Mono<Void> deletePlan(String id) {
-        return findExisting(id)
+        return transactions.inTransaction(findExisting(id)
                 .filter(Plan::isDeletable)
                 .switchIfEmpty(Mono.error(BusinessException.Type.CANNOT_DELETE_NON_DRAFT.defer()))
                 .flatMap(plan -> planGateway.deleteById(id)
-                        .then(Mono.defer(() -> eventPublisher.publish(PlanChanged.of(plan, ChangeType.DELETED)))));
+                        .then(Mono.defer(() -> eventPublisher.publish(PlanChanged.of(plan, ChangeType.DELETED))))));
     }
 
-    /** Persiste el plan y, solo si se guardó, emite catalog.plan.changed. */
+    /** Persiste el plan y, solo si se guardó, emite catalog.plan.changed. Lo invoca siempre un método transaccional. */
     private Mono<Plan> saveAndEmit(Plan plan, ChangeType changeType) {
         return planGateway.save(plan)
                 .flatMap(saved -> eventPublisher.publish(PlanChanged.of(saved, changeType))

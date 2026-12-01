@@ -90,4 +90,5 @@ Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [x] Adaptadores: REST, R2DBC, RabbitMQ (Outbox).
 - [ ] Seguridad (JWT de Keycloak).
 - [x] app-service: arranque, wiring, configuración y docker-compose (prueba de humo HTTP → outbox → RabbitMQ).
-- [ ] Transacciones (el Outbox necesita la transacción para ser atómico) y concurrencia (`@Version`, `SKIP LOCKED`).
+- [x] Transacciones: cada cambio y su evento en el outbox se confirman o se revierten juntos.
+- [ ] Concurrencia: `@Version` con `If-Match`, bloqueo al archivar planes y `SKIP LOCKED` en el relay.

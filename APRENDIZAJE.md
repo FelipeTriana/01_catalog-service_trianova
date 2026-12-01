@@ -11,7 +11,7 @@
 3. [Inmutabilidad del dominio](#3-inmutabilidad-del-dominio)
 4. [`@Singular` (Lombok)](#4-singular-lombok)
 5. [Eventos de dominio: `PriceUpdated`](#5-eventos-de-dominio-priceupdated)
-6. [Referencias a métodos (`planGateway::save`)](#6-referencias-a-métodos-plangatewaysave)
+6. [Referencias a métodos (`agentGateway::save`)](#6-referencias-a-métodos-agentgatewaysave)
 7. [Pruebas: dónde viven y cómo se ejecutan](#7-pruebas-dónde-viven-y-cómo-se-ejecutan)
 8. [Testcontainers: ciclo de vida del contenedor](#8-testcontainers-ciclo-de-vida-del-contenedor)
 9. [Flyway: migraciones de base de datos](#9-flyway-migraciones-de-base-de-datos)
@@ -20,6 +20,17 @@
 12. [`Mono.zip`: combinar flujos reactivos](#12-monozip-combinar-flujos-reactivos)
 13. [Encoding UTF-8 en el build (trampa de Windows)](#13-encoding-utf-8-en-el-build-trampa-de-windows)
 14. [`@SpringBootConfiguration` y la búsqueda por paquetes](#14-springbootconfiguration-y-la-búsqueda-por-paquetes)
+15. [Relaciones one-to-many: JPA vs. R2DBC vs. agregados](#15-relaciones-one-to-many-jpa-vs-r2dbc-vs-agregados)
+16. [La foreign key no es lo que permite consultar](#16-la-foreign-key-no-es-lo-que-permite-consultar)
+17. [Mappers: dentro del adaptador, no en un módulo `helpers` global](#17-mappers-dentro-del-adaptador-no-en-un-módulo-helpers-global)
+18. [Atomicidad: por qué `save()` del Plan necesita una transacción](#18-atomicidad-por-qué-save-del-plan-necesita-una-transacción)
+19. [Upsert "check-then-act" y condiciones de carrera](#19-upsert-check-then-act-y-condiciones-de-carrera)
+20. [La capa web: el DTO como tercera representación](#20-la-capa-web-el-dto-como-tercera-representación)
+21. [Errores RFC 7807 (`ProblemDetail`) y switch exhaustivo](#21-errores-rfc-7807-problemdetail-y-switch-exhaustivo)
+22. [Flag `-parameters` y slice test de WebFlux](#22-flag--parameters-y-slice-test-de-webflux)
+23. [Ciclo de vida como tabla de transiciones e invariante explícita](#23-ciclo-de-vida-como-tabla-de-transiciones-e-invariante-explícita)
+24. [Transactional Outbox: publicar eventos sin perderlos](#24-transactional-outbox-publicar-eventos-sin-perderlos)
+25. [Atomicidad con `TransactionalOperator`: el cambio y su evento, todo o nada](#25-atomicidad-con-transactionaloperator-el-cambio-y-su-evento-todo-o-nada)
 
 ---
 
@@ -59,8 +70,8 @@ En el proyecto:
 `price.setAmount(...)` por fuera; se le pide al `Plan` con `plan.changePrice(...)`,
 y el `Plan` valida (no dos precios para el mismo ciclo, estado válido, etc.).
 
-> Analogía: un `Pedido` (raíz) y sus `ItemsDelPedido` (piezas internas). No agregás
-> un ítem por abajo; se lo pedís al pedido, que valida. El pedido entra y sale completo.
+> Analogía: un `Pedido` (raíz) y sus `ItemsDelPedido` (piezas internas). No se agrega
+> un ítem por abajo; se le pide al pedido, que valida. El pedido entra y sale completo.
 
 **Impacto en persistencia:** al guardar un agregado, se guarda el todo. `Agent` fue
 el caso fácil (una sola tabla). `Plan` es el difícil: raíz + precios + features en
@@ -98,7 +109,8 @@ Plan pub   = plan.publish();  // falla si no hay precio o no está en DRAFT
   inmutable no necesita locks: nadie lo cambia por debajo.
 - **Sin efectos colaterales ocultos.** `changePrice` no ensucia el original; devuelve
   otro. Código predecible, fácil de testear y debuggear.
-- **El historial no se pisa.** Tenés el objeto viejo y el nuevo para comparar.
+- **El historial no se pisa.** Se conservan el objeto viejo y el nuevo para comparar
+  (así `PriceUpdated` obtiene el monto anterior).
 
 > Conclusión: la inmutabilidad no impide crear una versión nueva (eso es lo deseado);
 > impide modificar la existente salteándose las reglas.
@@ -149,47 +161,44 @@ Detalles importantes:
 
 - El nombre está en **pasado** (`PriceUpdated`, no `UpdatePrice`): es un hecho
   consumado, no una orden.
-- Lleva toda la info para actuar sin volver a preguntar: `planId`, `agentId`,
-  `amount`, `currency`, `billingCycle`, `occurredAt`.
+- Lleva toda la info para actuar sin volver a preguntar: `eventId`, `occurredAt`,
+  `agentId`, `planId`, `billingCycle`, `oldAmount` y `newAmount`.
 - Routing key: `catalog.price.updated`, exchange `trianova.events`.
 
 **Orden en el caso de uso (`PlanUseCase.changePrice`):** primero persistir, después
-anunciar. No se grita "el precio cambió" si todavía no se guardó.
+anunciar. No se anuncia "el precio cambió" si todavía no se guardó. El evento se arma
+con el plan **anterior** (`before`) para conocer el monto viejo.
 
 ```java
-.map(plan -> plan.changePrice(newPrice))  // el dominio cambia el precio
-.flatMap(planGateway::save)               // 1° PERSISTO
-.flatMap(saved -> eventPublisher.publish( // 2° ANUNCIO
-        new PriceUpdated(...)).thenReturn(saved));
+return transactions.inTransaction(findExisting(planId)
+        .flatMap(before -> planGateway.save(before.changePrice(newPrice))   // 1° PERSISTE
+                .flatMap(saved -> eventPublisher.publish(                    // 2° ANUNCIA
+                        PriceUpdated.of(before, newPrice)).thenReturn(saved))));
 ```
 
 **Premio:** mañana nace un servicio nuevo interesado en precios; se suscribe a
 `catalog.price.updated` y listo. Líneas tocadas en Catalog: **cero**.
 
-**Pendientes anotados:**
-
-- Hoy `EventPublisher` es solo un puerto (interfaz). El adaptador real a RabbitMQ
-  (`driven-adapters/rabbitmq`) todavía no existe; en los tests se mockea.
-- Publicar justo después de guardar tiene una trampa (¿y si RabbitMQ se cae ahí?).
-  Se resuelve con el patrón **Transactional Outbox** (pendiente, con el adaptador de
-  RabbitMQ).
+Cómo se entrega el evento sin perderlo: entradas 24 (Transactional Outbox) y 25
+(atomicidad entre el cambio y su evento).
 
 ---
 
-## 6. Referencias a métodos (`planGateway::save`)
+## 6. Referencias a métodos (`agentGateway::save`)
 
 **Pregunta que lo originó:** *"¿Ahí no deberías referirte al plan?"*
 
-`planGateway::save` es una **referencia a método**: azúcar sintáctico para una lambda.
-Son equivalentes:
+`agentGateway::save` es una **referencia a método**: azúcar sintáctico para una lambda.
+Son equivalentes (`AgentUseCase.archiveAgent`):
 
 ```java
-.flatMap(planGateway::save)               // referencia a método
-.flatMap(plan -> planGateway.save(plan))  // lambda — exactamente lo mismo
+.map(Agent::archive)
+.flatMap(agentGateway::save)                 // referencia a método
+.flatMap(agent -> agentGateway.save(agent))  // lambda: exactamente lo mismo
 ```
 
-El `plan` llega del operador anterior de la cadena reactiva (el `map` que emitió el
-`Plan` modificado). `objeto::metodo` significa *"tomá el valor que llega y llamá a
+El `agent` llega del operador anterior de la cadena reactiva (el `map` que emitió el
+`Agent` archivado). `objeto::metodo` significa *"tomar el valor que llega y llamar a
 `objeto.metodo(valor)`"*. El argumento es implícito pero está.
 
 Se prefiere la referencia cuando solo se pasa el valor tal cual. Si hay que
@@ -224,6 +233,14 @@ Convención de nombres:
 
 Muestra % de éxito, duración, cada test y, si falla, el stack trace completo.
 
+**Reportes de todo el proyecto:** `./gradlew check` corre todas las pruebas y, desde
+`app-service` (el módulo que depende de todos), genera dos reportes agregados:
+
+```
+applications/app-service/build/reports/tests/unit-test/aggregated-results/index.html   # pruebas
+applications/app-service/build/reports/jacoco/testCodeCoverageReport/html/index.html  # cobertura
+```
+
 ---
 
 ## 8. Testcontainers: ciclo de vida del contenedor
@@ -236,8 +253,8 @@ contenedor tuyo.
 
 La librería **Testcontainers** levanta su **propio** PostgreSQL efímero para el test
 y lo destruye al terminar. No usa `postgres_db_container` ni ningún contenedor
-preexistente. Por eso el test es reproducible en cualquier máquina (tu PC, otra, un
-pipeline): siempre se trae una base limpia desde cero.
+preexistente. Por eso el test es reproducible en cualquier máquina o pipeline:
+siempre se trae una base limpia desde cero.
 
 Ciclo de vida (declarativo, en `AgentRepositoryAdapterIT.java`):
 
@@ -276,8 +293,17 @@ static void r2dbcProps(DynamicPropertyRegistry registry) {
 5. (fin de la clase)      → Testcontainers destruye el contenedor
 ```
 
-Hoy, esto se usa **solo** en `AgentRepositoryAdapterIT.java`. Cada adaptador futuro
-tendrá su propio `IT` con el contenedor que necesite.
+**Dos formas de manejar el ciclo de vida en el proyecto:**
+
+- **`@Container static` (un contenedor por clase):** los IT de los adaptadores
+  (`AgentRepositoryAdapterIT`, `PlanRepositoryAdapterIT`, `OutboxIT`).
+- **Patrón singleton (un contenedor por ejecución):** las pruebas del servicio
+  completo heredan de `AbstractServiceIT`, que inicia los contenedores una sola vez
+  con `Startables.deepStart(...)` y sin `@Container`. Así todas las clases comparten
+  contenedores y el mismo contexto de Spring (que Spring cachea entre clases). Con
+  `@Container`, cada clase detendría el contenedor al terminar y el contexto cacheado
+  quedaría apuntando a un puerto muerto. Testcontainers (Ryuk) elimina los
+  contenedores al terminar la JVM.
 
 ---
 
@@ -310,6 +336,13 @@ static void migrate() {
   `src/main/resources/db/migration/`, donde vive `V1__create_agents.sql`.
 - Corre **después** de levantar el contenedor y **antes** de los `@Test`, para que
   las tablas existan cuando se prueba el adaptador.
+
+**En la aplicación** nadie llama a Flyway a mano: Spring Boot lo ejecuta al arrancar el
+`app-service`, sobre JDBC (`spring.flyway.url`), porque Flyway no funciona con R2DBC.
+Aplica V1 y V2 (módulo r2dbc-repository) y V3 (módulo rabbitmq), que comparten la
+carpeta `classpath:db/migration`. El tráfico normal sigue por R2DBC.
+
+---
 
 ## 10. Persistir un agregado en varias tablas (desarmar/re-ensamblar)
 
@@ -356,11 +389,9 @@ private Mono<Plan> reassemble(PlanData data) {
 `Plan` del dominio no sabe que son tres tablas; recibe y entrega un agregado
 completo. Toda la fealdad del SQL multi-tabla queda encerrada acá.
 
-**Pendiente anotado (consistencia):** el `save` toca varias tablas y hoy NO está
-dentro de una transacción. Si falla a mitad de camino, puede quedar inconsistente.
-Cuando el `app-service` aporte un `ReactiveTransactionManager`, `save` debe correr
-en una transacción (`TransactionalOperator` / `@Transactional`) para que el
-borrar-e-insertar sea atómico. (Verificado en `PlanRepositoryAdapterIT`.)
+**Consistencia:** el `save` toca varias tablas, así que no puede quedar a mitad de
+camino. No abre su propia transacción: se une a la del caso de uso que lo invoca
+(entradas 18 y 25).
 
 ---
 
@@ -421,9 +452,8 @@ test {
 }
 ```
 
-**Lección:** nunca dependas del encoding por defecto del SO. Fijá UTF-8 explícito en
-el build; así compila igual en tu Windows, en el Linux de un compañero y en el
-pipeline.
+**Lección:** nunca depender del encoding por defecto del sistema operativo. Con UTF-8
+fijado en el build, el proyecto compila igual en Windows, en Linux y en el pipeline.
 
 ---
 
@@ -514,7 +544,8 @@ Con una transacción, todo es una unidad: o se aplica completo o se revierte
 .as(transactionalOperator::transactional)
 ```
 
-**Pendiente:** requiere el `ReactiveTransactionManager` que aporta el `app-service`.
+**Resuelto en la entrada 25:** la transacción la abre el caso de uso y el `save` se
+une a ella, junto con el insert del evento en el outbox.
 
 ---
 
@@ -629,9 +660,10 @@ plan PUBLISHED.* Cada operación se diseña preguntando si puede romperla:
 error de estado (INVALID_STATE_TRANSITION) no se disfraza de otro error ni gasta
 una consulta innecesaria.
 
-**Orden de los borrados sin transacción:** primero los hijos (planes) y después el
-padre (agente). Si falla a mitad de camino, queda un DRAFT con menos planes, que
-es un estado válido; al revés quedarían planes huérfanos.
+**Borrado de un agente:** primero sus planes y después el agente, todo dentro de una
+transacción (entrada 25). Si algo falla, no se borra nada.
+
+---
 
 ## 24. Transactional Outbox: publicar eventos sin perderlos
 
@@ -640,11 +672,11 @@ avisar a RabbitMQ. Son dos sistemas distintos, y no existe una transacción que
 abarque a los dos. Cualquier orden falla:
 
 - Guardar y después enviar: si RabbitMQ está caído, el precio cambió y nadie se entera.
-- Enviar y después guardar: si el guardado falla, avisaste de un cambio que no existe.
+- Enviar y después guardar: si el guardado falla, se avisó de un cambio que no existe.
 
 **Solución:** no hablar con RabbitMQ desde el caso de uso. El evento se guarda en
 una tabla `outbox` **de la misma base**, junto con el cambio. Con una transacción
-(llega con el app-service), los dos se confirman o se descartan juntos. Después,
+(entrada 25), los dos se confirman o se descartan juntos. Después,
 un proceso aparte (`OutboxRelay`) lee las filas pendientes, las envía y las marca.
 
 ```
@@ -675,3 +707,101 @@ reenvía. Por eso cada evento lleva `eventId`: el consumidor descarta el repetid
 - Spring AMQP en lugar de Reactor RabbitMQ (sin mantenimiento desde 2023). El envío
   bloqueante corre en `boundedElastic`, fuera del camino de las peticiones HTTP.
 - `published_at` en lugar de un booleano: además de "si", dice "cuándo".
+
+---
+
+## 25. Atomicidad con `TransactionalOperator`: el cambio y su evento, todo o nada
+
+**Bug reproducido:** `changePrice` hacía dos escrituras independientes: guardar el
+precio y después insertar el evento en `outbox`. Sin transacción, cada sentencia se
+confirma sola (*autocommit*). Si el insert del outbox fallaba, el precio ya estaba
+guardado: la API respondía 500, el precio había cambiado y ningún servicio se
+enteraba.
+
+**Cómo se reproduce** (a mano con psql y, automático, en `TransactionalConsistencyIT`):
+
+```sql
+ALTER TABLE outbox ADD CONSTRAINT test_block CHECK (false) NOT VALID;  -- el outbox rechaza filas nuevas
+-- PUT /api/v1/admin/plans/{id}/price con 69900  ->  500
+--   antes de la corrección: prices.amount = 69900 (cambió) y ningún evento nuevo
+--   después:                prices.amount = 59900 (rollback)
+ALTER TABLE outbox DROP CONSTRAINT test_block;
+```
+
+`NOT VALID` aplica la restricción solo a las filas nuevas; las existentes no se revisan.
+
+**Solución:** cada caso de uso que escribe más de una vez corre completo dentro de
+una transacción, respetando la arquitectura hexagonal:
+
+```
+PlanUseCase ──usa──> TransactionalGateway          (puerto, en el dominio, sin Spring)
+                            ▲ implementa
+                     R2dbcTransactionalAdapter ──> TransactionalOperator   (infraestructura)
+```
+
+```java
+// Caso de uso: la unidad atómica es "cambio de negocio + su evento".
+public Mono<Plan> changePrice(String planId, Price newPrice) {
+    return transactions.inTransaction(findExisting(planId)
+            .flatMap(before -> planGateway.save(before.changePrice(newPrice))
+                    .flatMap(saved -> eventPublisher.publish(PriceUpdated.of(before, newPrice))
+                            .thenReturn(saved))));
+}
+
+// Adaptador R2DBC
+public <T> Mono<T> inTransaction(Mono<T> work) {
+    return work.as(operator::transactional);
+}
+```
+
+**Cómo funciona por dentro:**
+
+1. Al suscribirse al `Mono`, `TransactionalOperator` toma una conexión y ejecuta `BEGIN`.
+2. Guarda la transacción en el **contexto de Reactor**, no en un `ThreadLocal`. En
+   WebFlux una misma petición puede pasar por varios hilos: el contexto viaja con el
+   flujo; un `ThreadLocal` se quedaría en el hilo anterior.
+3. Los repositorios R2DBC y el `DatabaseClient` del outbox buscan la transacción en
+   ese contexto y usan la misma conexión.
+4. Si el `Mono` completa, `COMMIT`. Si emite un error, `ROLLBACK`, y el error sigue
+   su camino hasta el controller (500).
+
+**Decisiones:**
+
+- **Un puerto en lugar de `@Transactional`.** Los casos de uso no dependen de Spring
+  (entrada 1). El puerto declara *qué* se necesita (atomicidad); el adaptador decide
+  *cómo* (transacción R2DBC).
+- **La transacción envuelve el caso de uso completo**, no solo el `save`. Quien sabe
+  que "cambio + evento" es una unidad es el caso de uso. `PlanRepositoryAdapter.save`
+  no abre su propia transacción: se une a la del caso de uso.
+- **Solo donde hay más de una escritura:** todas las operaciones de `PlanUseCase`
+  (guardan y emiten) y `deleteAgent`. Un `save` único sin evento ya es atómico.
+- **RabbitMQ queda fuera.** Un rollback de PostgreSQL no puede "desenviar" un
+  mensaje. Por eso el caso de uso solo escribe en el outbox, que está en la misma
+  base, y el relay envía después (entrada 24).
+- **Pruebas:** en las unitarias el puerto se reemplaza por `PassThroughTransactions`,
+  que deja pasar el flujo. La atomicidad real solo se puede probar contra una base
+  real (`TransactionalConsistencyIT`).
+
+**Lo que la transacción NO resuelve:** atomicidad no es aislamiento. Con el nivel por
+defecto de PostgreSQL (`READ COMMITTED`), dos transacciones concurrentes pueden leer
+el mismo estado y decidir las dos con datos que ya no son ciertos. Ese es el origen de
+la carrera de `archivePlan` y de la actualización perdida (*lost update*), que se
+resuelven con bloqueos o versiones, no con más transacciones.
+
+**Preguntas de entrevista:**
+
+- *¿Qué garantiza la A de ACID?* Que un conjunto de operaciones se aplica completo o
+  no se aplica nada.
+- *¿Por qué a veces `@Transactional` no tiene efecto?* Spring la aplica con un proxy.
+  Si un método llama a otro método anotado del mismo bean (`this.metodo()`), la
+  llamada no pasa por el proxy y no hay transacción. Tampoco aplica sobre métodos
+  privados. En código reactivo, además, se pierde si el trabajo sale del flujo
+  (por ejemplo, un `subscribe()` suelto dentro del método).
+- *¿Cómo se propaga una transacción en WebFlux si no hay `ThreadLocal`?* Por el
+  `Context` de Reactor, que viaja con la suscripción.
+- *¿Se puede incluir el envío a RabbitMQ en la transacción de la base?* Solo con una
+  transacción distribuida (2PC/XA), lenta y frágil. El Transactional Outbox evita
+  necesitarla.
+- *¿Por qué las transacciones deben ser cortas?* Mientras está abierta, retiene una
+  conexión del pool y los bloqueos de las filas que escribió. Nunca se hacen llamadas
+  de red lentas dentro de una transacción.

@@ -6,6 +6,7 @@ import com.trianova.catalog.domain.common.Money;
 import com.trianova.catalog.domain.common.PublicationStatus;
 import com.trianova.catalog.domain.common.event.EventPublisher;
 import com.trianova.catalog.domain.common.ex.BusinessException;
+import com.trianova.catalog.usecase.PassThroughTransactions;
 import com.trianova.catalog.domain.plan.BillingCycle;
 import com.trianova.catalog.domain.plan.Feature;
 import com.trianova.catalog.domain.plan.Plan;
@@ -55,7 +56,7 @@ class PlanUseCaseTest {
         // Los mocks no ejecutan métodos default: se delega en la implementación real del puerto.
         lenient().when(agentGateway.findByIdOrSlug(anyString())).thenCallRealMethod();
         lenient().when(eventPublisher.publish(any())).thenReturn(Mono.empty());
-        useCase = new PlanUseCase(planGateway, agentGateway, eventPublisher);
+        useCase = new PlanUseCase(planGateway, agentGateway, eventPublisher, new PassThroughTransactions());
     }
 
     private Price monthly(String amount) {

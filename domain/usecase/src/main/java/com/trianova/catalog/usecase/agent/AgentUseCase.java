@@ -5,6 +5,7 @@ import com.trianova.catalog.domain.agent.gateway.AgentGateway;
 import com.trianova.catalog.domain.common.PublicationStatus;
 import com.trianova.catalog.domain.common.event.EventPublisher;
 import com.trianova.catalog.domain.common.ex.BusinessException;
+import com.trianova.catalog.domain.common.gateway.TransactionalGateway;
 import com.trianova.catalog.domain.plan.Plan;
 import com.trianova.catalog.domain.plan.event.PlanChanged;
 import com.trianova.catalog.domain.plan.gateway.PlanGateway;
@@ -28,6 +29,7 @@ public class AgentUseCase {
     private final AgentGateway agentGateway;
     private final PlanGateway planGateway;
     private final EventPublisher eventPublisher;
+    private final TransactionalGateway transactions;
 
     public Flux<Agent> findPublishedAgents() {
         return agentGateway.findByStatus(PublicationStatus.PUBLISHED);
@@ -86,19 +88,18 @@ public class AgentUseCase {
 
     /**
      * Solo un DRAFT se elimina, junto con todos sus planes: el agente nunca fue
-     * público, así que ningún cliente pudo suscribirse a ellos. Primero los planes
-     * y luego el agente: si algo falla a mitad, queda un DRAFT con menos planes
-     * (estado válido) y no planes huérfanos. Reintentar completa la operación.
-     * Al final emite DELETED por cada plan borrado: los consumidores recibieron su CREATED.
+     * público, así que ningún cliente pudo suscribirse a ellos. Borrar los planes,
+     * borrar el agente y emitir un DELETED por cada plan (los consumidores recibieron
+     * su CREATED) corre en una sola transacción: si algo falla, no se borra nada.
      */
     public Mono<Void> deleteAgent(String id) {
-        return findExisting(id)
+        return transactions.inTransaction(findExisting(id)
                 .filter(Agent::isDeletable)
                 .switchIfEmpty(Mono.error(BusinessException.Type.CANNOT_DELETE_NON_DRAFT.defer()))
                 .flatMap(agent -> planGateway.findByAgentId(id).collectList())
                 .flatMap(plans -> planGateway.deleteByAgentId(id)
                         .then(Mono.defer(() -> agentGateway.deleteById(id)))
-                        .then(Mono.defer(() -> emitDeleted(plans))));
+                        .then(Mono.defer(() -> emitDeleted(plans)))));
     }
 
     private Mono<Void> emitDeleted(List<Plan> plans) {

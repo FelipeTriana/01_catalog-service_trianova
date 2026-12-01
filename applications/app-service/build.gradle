@@ -46,4 +46,6 @@ dependencies {
     testImplementation 'org.testcontainers:postgresql'
     testImplementation 'org.testcontainers:rabbitmq'
     testImplementation 'org.springframework.boot:spring-boot-starter-amqp'
+    // Para que las pruebas de integración consulten y alteren la base directamente.
+    testImplementation 'org.springframework.boot:spring-boot-starter-data-r2dbc'
 }

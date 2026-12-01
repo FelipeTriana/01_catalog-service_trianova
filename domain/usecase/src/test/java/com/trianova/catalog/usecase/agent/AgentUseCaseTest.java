@@ -6,6 +6,7 @@ import com.trianova.catalog.domain.common.PublicationStatus;
 import com.trianova.catalog.domain.common.event.DomainEvent;
 import com.trianova.catalog.domain.common.event.EventPublisher;
 import com.trianova.catalog.domain.common.ex.BusinessException;
+import com.trianova.catalog.usecase.PassThroughTransactions;
 import com.trianova.catalog.domain.plan.Plan;
 import com.trianova.catalog.domain.plan.event.PlanChanged;
 import com.trianova.catalog.domain.plan.gateway.PlanGateway;
@@ -51,7 +52,7 @@ class AgentUseCaseTest {
     void setUp() {
         // Los mocks no ejecutan métodos default: se delega en la implementación real del puerto.
         lenient().when(agentGateway.findByIdOrSlug(anyString())).thenCallRealMethod();
-        useCase = new AgentUseCase(agentGateway, planGateway, eventPublisher);
+        useCase = new AgentUseCase(agentGateway, planGateway, eventPublisher, new PassThroughTransactions());
     }
 
     private Agent draftAgent() {

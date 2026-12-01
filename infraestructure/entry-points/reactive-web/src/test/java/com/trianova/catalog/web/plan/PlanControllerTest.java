@@ -14,6 +14,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.reactive.WebFluxTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import reactor.core.publisher.Mono;
@@ -24,6 +25,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
@@ -157,20 +159,48 @@ class PlanControllerTest {
     }
 
     @Test
-    void updatePlanPassesPathIdAndBody() {
-        when(planUseCase.updatePlan(eq("p1"), any())).thenReturn(Mono.just(proPlan(PublicationStatus.DRAFT)));
+    void createPlanReturnsTheVersionAsETag() {
+        when(planUseCase.createPlan(any()))
+                .thenReturn(Mono.just(proPlan(PublicationStatus.DRAFT).toBuilder().version(0L).build()));
+
+        client.post().uri("/api/v1/admin/agents/a1/plans")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue("{\"name\":\"Pro\"}")
+                .exchange()
+                .expectStatus().isCreated()
+                .expectHeader().valueEquals(HttpHeaders.ETAG, "\"0\"")
+                .expectBody().jsonPath("$.version").isEqualTo(0);
+    }
+
+    @Test
+    void findPlanForAdminReturnsAnyStatusWithETag() {
+        when(planUseCase.findPlan("p1"))
+                .thenReturn(Mono.just(proPlan(PublicationStatus.DRAFT).toBuilder().version(4L).build()));
+
+        client.get().uri("/api/v1/admin/plans/p1").exchange()
+                .expectStatus().isOk()
+                .expectHeader().valueEquals(HttpHeaders.ETAG, "\"4\"")
+                .expectBody().jsonPath("$.status").isEqualTo("DRAFT");
+    }
+
+    @Test
+    void updatePlanPassesPathIdIfMatchVersionAndBody() {
+        when(planUseCase.updatePlan(eq("p1"), eq(3L), any()))
+                .thenReturn(Mono.just(proPlan(PublicationStatus.DRAFT).toBuilder().version(4L).build()));
 
         client.put().uri("/api/v1/admin/plans/p1")
                 .contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.IF_MATCH, "\"3\"")
                 .bodyValue("""
                         {"name":"Pro Plus","description":"Nueva",
                          "features":[{"code":"MAX_RUNS","name":"Ejecuciones/mes","limitValue":"20000"}]}
                         """)
                 .exchange()
-                .expectStatus().isOk();
+                .expectStatus().isOk()
+                .expectHeader().valueEquals(HttpHeaders.ETAG, "\"4\"");
 
         ArgumentCaptor<Plan> captor = ArgumentCaptor.forClass(Plan.class);
-        verify(planUseCase).updatePlan(eq("p1"), captor.capture());
+        verify(planUseCase).updatePlan(eq("p1"), eq(3L), captor.capture());
         assertEquals("Pro Plus", captor.getValue().getName());
         assertEquals("Nueva", captor.getValue().getDescription());
         assertEquals(1, captor.getValue().getFeatures().size());
@@ -178,15 +208,68 @@ class PlanControllerTest {
     }
 
     @Test
+    void updatePlanAcceptsAWeakETag() {
+        when(planUseCase.updatePlan(eq("p1"), eq(3L), any()))
+                .thenReturn(Mono.just(proPlan(PublicationStatus.DRAFT).toBuilder().version(4L).build()));
+
+        client.put().uri("/api/v1/admin/plans/p1")
+                .contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.IF_MATCH, "W/\"3\"")
+                .bodyValue("{\"name\":\"Pro Plus\"}")
+                .exchange()
+                .expectStatus().isOk();
+    }
+
+    @Test
+    void updatePlanWithoutIfMatchReturns428() {
+        client.put().uri("/api/v1/admin/plans/p1")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue("{\"name\":\"Pro Plus\"}")
+                .exchange()
+                .expectStatus().isEqualTo(428)
+                .expectBody().jsonPath("$.code").isEqualTo("PRECONDITION_REQUIRED");
+
+        verify(planUseCase, never()).updatePlan(anyString(), anyLong(), any());
+    }
+
+    @Test
+    void updatePlanWithAnIfMatchThatIsNotAVersionReturns400() {
+        client.put().uri("/api/v1/admin/plans/p1")
+                .contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.IF_MATCH, "*")
+                .bodyValue("{\"name\":\"Pro Plus\"}")
+                .exchange()
+                .expectStatus().isBadRequest()
+                .expectBody().jsonPath("$.code").isEqualTo("INVALID_INPUT");
+
+        verify(planUseCase, never()).updatePlan(anyString(), anyLong(), any());
+    }
+
+    @Test
+    void updatePlanWithAStaleVersionReturns409() {
+        when(planUseCase.updatePlan(eq("p1"), eq(3L), any()))
+                .thenReturn(Mono.error(BusinessException.Type.CONCURRENT_MODIFICATION.build()));
+
+        client.put().uri("/api/v1/admin/plans/p1")
+                .contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.IF_MATCH, "\"3\"")
+                .bodyValue("{\"name\":\"Pro Plus\"}")
+                .exchange()
+                .expectStatus().isEqualTo(409)
+                .expectBody().jsonPath("$.code").isEqualTo("CONCURRENT_MODIFICATION");
+    }
+
+    @Test
     void updatePlanWithInvalidFeatureReturns400() {
         client.put().uri("/api/v1/admin/plans/p1")
                 .contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.IF_MATCH, "\"3\"")
                 .bodyValue("{\"name\":\"Pro\",\"features\":[{\"name\":\"Sin código\"}]}")
                 .exchange()
                 .expectStatus().isBadRequest()
                 .expectBody().jsonPath("$.code").isEqualTo("VALIDATION_FAILED");
 
-        verify(planUseCase, never()).updatePlan(anyString(), any());
+        verify(planUseCase, never()).updatePlan(anyString(), anyLong(), any());
     }
 
     @Test

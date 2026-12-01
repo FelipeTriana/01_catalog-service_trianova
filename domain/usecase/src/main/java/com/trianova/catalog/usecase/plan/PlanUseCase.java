@@ -57,8 +57,19 @@ public class PlanUseCase {
                         .build(), ChangeType.CREATED)));
     }
 
-    public Mono<Plan> updatePlan(String id, Plan data) {
+    /** Detalle para administración: cualquier estado, con su versión vigente. */
+    public Mono<Plan> findPlan(String id) {
+        return findExisting(id);
+    }
+
+    /**
+     * Reemplaza nombre, descripción y features. expectedVersion es la versión que el
+     * cliente leyó: si alguien guardó después, responde CONCURRENT_MODIFICATION en vez
+     * de pisar ese cambio (actualización perdida).
+     */
+    public Mono<Plan> updatePlan(String id, long expectedVersion, Plan data) {
         return transactions.inTransaction(findExisting(id)
+                .map(existing -> existing.requireVersion(expectedVersion))
                 .flatMap(existing -> saveAndEmit(existing.toBuilder()
                         .name(data.getName())
                         .description(data.getDescription())

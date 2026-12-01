@@ -4,7 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.time.Instant;
 
-/** Representación HTTP de un agente. */
+/** Representación HTTP de un agente. version es la misma que viaja en el header ETag. */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record AgentResponse(
         String id,
@@ -14,5 +14,6 @@ public record AgentResponse(
         String category,
         String status,
         Instant createdAt,
-        Instant updatedAt) {
+        Instant updatedAt,
+        Long version) {
 }

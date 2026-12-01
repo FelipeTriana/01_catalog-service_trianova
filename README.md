@@ -21,7 +21,7 @@ domain/
 infraestructure/
   entry-points/reactive-web/   # Controllers REST, DTOs y errores RFC 7807.
   driven-adapters/
-    r2dbc-repository/          # Persistencia reactiva en PostgreSQL (migraciones V1 y V2).
+    r2dbc-repository/          # Persistencia reactiva en PostgreSQL (migraciones V1, V2 y V4).
     rabbitmq/                  # Eventos vía Transactional Outbox (migración V3) + relay a RabbitMQ.
     security/                  # Resource server que valida el JWT de Keycloak (próximo paso).
   helpers/r2dbc-commons/       # AdapterOperations reactivo.
@@ -52,13 +52,25 @@ Configuración:
 
 **Regla de oro:** las dependencias apuntan siempre hacia adentro (hacia el dominio).
 
+## Edición concurrente (ETag / If-Match)
+
+Cada respuesta con un único plan o agente trae su versión en el header `ETag` (y en el
+campo `version`). Los `PUT /api/v1/admin/plans/{id}` y `PUT /api/v1/admin/agents/{id}`
+reemplazan el recurso completo, así que exigen devolverla en `If-Match`:
+
+| Caso | Respuesta |
+|---|---|
+| Sin `If-Match` | 428 `PRECONDITION_REQUIRED` |
+| Versión vieja (alguien guardó antes) | 409 `CONCURRENT_MODIFICATION`: recargar con `GET /api/v1/admin/plans/{id}` o `GET /api/v1/admin/agents/{id}` |
+| Versión vigente | 200 con el `ETag` nuevo |
+
 ## Correr el servicio
 
 ```bash
 # Infraestructura local: PostgreSQL 16 y RabbitMQ (consola en http://localhost:15672, guest/guest)
 docker compose up -d
 
-# Arranca en http://localhost:8080; Flyway aplica V1..V3 al iniciar
+# Arranca en http://localhost:8080; Flyway aplica V1..V4 al iniciar
 ./gradlew :applications-app-service:bootRun
 
 # Salud
@@ -91,4 +103,5 @@ Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [ ] Seguridad (JWT de Keycloak).
 - [x] app-service: arranque, wiring, configuración y docker-compose (prueba de humo HTTP → outbox → RabbitMQ).
 - [x] Transacciones: cada cambio y su evento en el outbox se confirman o se revierten juntos.
-- [ ] Concurrencia: `@Version` con `If-Match`, bloqueo al archivar planes y `SKIP LOCKED` en el relay.
+- [x] Concurrencia: bloqueo optimista con `@Version` e `If-Match` (sin actualizaciones perdidas).
+- [ ] Concurrencia: bloqueo al archivar planes y `SKIP LOCKED` en el relay.

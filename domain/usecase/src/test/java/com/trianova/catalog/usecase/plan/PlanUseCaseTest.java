@@ -163,6 +163,7 @@ class PlanUseCaseTest {
     void updatePlanReplacesNameDescriptionAndFeaturesButKeepsPrices() {
         Plan existing = draftPlanWithPrice().toBuilder()
                 .feature(new Feature("OLD", "Old", null, null))
+                .version(3L)
                 .build();
         Plan data = Plan.builder()
                 .name("Pro Plus").description("Nueva")
@@ -171,7 +172,7 @@ class PlanUseCaseTest {
         when(planGateway.findById("p1")).thenReturn(Mono.just(existing));
         when(planGateway.save(any(Plan.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
-        StepVerifier.create(useCase.updatePlan("p1", data))
+        StepVerifier.create(useCase.updatePlan("p1", 3L, data))
                 .expectNextMatches(p -> p.getName().equals("Pro Plus")
                         && p.getDescription().equals("Nueva")
                         && p.getFeatures().size() == 1
@@ -179,6 +180,19 @@ class PlanUseCaseTest {
                         && p.getPrices().size() == 1
                         && p.getUpdatedAt() != null)
                 .verifyComplete();
+    }
+
+    @Test
+    void updatePlanWithAStaleVersionFailsWithoutSavingOrEmitting() {
+        when(planGateway.findById("p1")).thenReturn(Mono.just(draftPlanWithPrice().toBuilder().version(4L).build()));
+
+        StepVerifier.create(useCase.updatePlan("p1", 3L, Plan.builder().name("Pro Plus").build()))
+                .expectErrorMatches(e -> e instanceof BusinessException be
+                        && be.getType() == BusinessException.Type.CONCURRENT_MODIFICATION)
+                .verify();
+
+        verify(planGateway, never()).save(any());
+        verify(eventPublisher, never()).publish(any());
     }
 
     @Test
@@ -335,10 +349,10 @@ class PlanUseCaseTest {
 
     @Test
     void updatePlanEmitsUpdated() {
-        when(planGateway.findById("p1")).thenReturn(Mono.just(draftPlanWithPrice()));
+        when(planGateway.findById("p1")).thenReturn(Mono.just(draftPlanWithPrice().toBuilder().version(0L).build()));
         saveEchoesItsArgument();
 
-        StepVerifier.create(useCase.updatePlan("p1", Plan.builder().name("Pro+").build()))
+        StepVerifier.create(useCase.updatePlan("p1", 0L, Plan.builder().name("Pro+").build()))
                 .expectNextCount(1).verifyComplete();
 
         assertPlanChanged(PlanChanged.ChangeType.UPDATED);

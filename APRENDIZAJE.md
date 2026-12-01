@@ -31,6 +31,7 @@
 23. [Ciclo de vida como tabla de transiciones e invariante explícita](#23-ciclo-de-vida-como-tabla-de-transiciones-e-invariante-explícita)
 24. [Transactional Outbox: publicar eventos sin perderlos](#24-transactional-outbox-publicar-eventos-sin-perderlos)
 25. [Atomicidad con `TransactionalOperator`: el cambio y su evento, todo o nada](#25-atomicidad-con-transactionaloperator-el-cambio-y-su-evento-todo-o-nada)
+26. [Actualización perdida: bloqueo optimista con `@Version`, ETag e `If-Match`](#26-actualización-perdida-bloqueo-optimista-con-version-etag-e-if-match)
 
 ---
 
@@ -785,8 +786,8 @@ public <T> Mono<T> inTransaction(Mono<T> work) {
 **Lo que la transacción NO resuelve:** atomicidad no es aislamiento. Con el nivel por
 defecto de PostgreSQL (`READ COMMITTED`), dos transacciones concurrentes pueden leer
 el mismo estado y decidir las dos con datos que ya no son ciertos. Ese es el origen de
-la carrera de `archivePlan` y de la actualización perdida (*lost update*), que se
-resuelven con bloqueos o versiones, no con más transacciones.
+la carrera de `archivePlan` y de la actualización perdida (*lost update*, entrada 26),
+que se resuelven con bloqueos o versiones, no con más transacciones.
 
 **Preguntas de entrevista:**
 
@@ -805,3 +806,130 @@ resuelven con bloqueos o versiones, no con más transacciones.
 - *¿Por qué las transacciones deben ser cortas?* Mientras está abierta, retiene una
   conexión del pool y los bloqueos de las filas que escribió. Nunca se hacen llamadas
   de red lentas dentro de una transacción.
+
+---
+
+## 26. Actualización perdida: bloqueo optimista con `@Version`, ETag e `If-Match`
+
+**Bug reproducido:** dos administradores abren el plan "Pro". A le cambia el nombre a
+"Pro Plus" y guarda. B, que todavía ve la versión anterior, le cambia la descripción y
+guarda. El `PUT` reemplaza el plan completo, así que el cambio de B lleva el nombre
+viejo y **borra en silencio el de A**. Los dos reciben 200. Esto es una actualización
+perdida (*lost update*): el último que guarda gana sin enterarse de que pisó algo.
+
+Una transacción no lo evita (entrada 25): cada `PUT` es atómico por separado; el
+problema es que B decidió con datos que ya no eran ciertos.
+
+**Cómo se reproduce** (a mano con dos pestañas de Postman y, automático, en
+`OptimisticLockingIT`):
+
+```
+A y B leen el plan          -> ETag: "0"
+A: PUT If-Match: "0"        -> 200, ETag: "1"
+B: PUT If-Match: "0"        -> antes: 200 y pisa a A   después: 409 CONCURRENT_MODIFICATION
+B: GET /admin/plans/{id}    -> ETag: "1", ve "Pro Plus", vuelve a editar con If-Match: "1"
+```
+
+**Solución: bloqueo optimista.** Cada fila lleva un número de versión que sube en cada
+cambio. Guardar exige decir sobre qué versión se trabajó; si ya no es la vigente, se
+rechaza. "Optimista" porque no bloquea nada al leer: asume que los choques son raros y
+los detecta al escribir.
+
+Son dos capas que se complementan:
+
+1. **Cliente ↔ servidor (HTTP).** La versión viaja en el header `ETag` de cada
+   respuesta con un único recurso y vuelve en `If-Match` en el `PUT`. El caso de uso
+   compara: `plan.requireVersion(expected)`. Esto cubre el caso de la reproducción, en
+   el que entre la lectura de B y su guardado pasan minutos.
+2. **Servidor ↔ base de datos (`@Version`).** Entre que el servidor lee la fila y la
+   guarda pasan milisegundos, y otra petición puede guardar en ese hueco. Spring Data
+   lo cierra con un `UPDATE` condicional:
+
+```sql
+UPDATE plans SET name = ?, ..., version = 2 WHERE id = ? AND version = 1
+-- 0 filas actualizadas  =>  OptimisticLockingFailureException
+```
+
+La comparación y la escritura son **una sola sentencia**, así que no hay hueco
+posible: si dos peticiones parten de la versión 1, PostgreSQL aplica la primera y la
+segunda no encuentra ninguna fila con `version = 1`.
+
+```java
+// Dato (adaptador R2DBC): Spring Data maneja la columna sola
+@Version
+private Long version;   // INSERT -> 0; cada UPDATE -> +1 con "WHERE version = ?"
+
+// Adaptador: el error de Spring se traduce al error de dominio
+.onErrorMap(OptimisticLockingFailureException.class,
+        e -> BusinessException.Type.CONCURRENT_MODIFICATION.build());
+
+// Caso de uso
+public Mono<Plan> updatePlan(String id, long expectedVersion, Plan data) {
+    return transactions.inTransaction(findExisting(id)
+            .map(existing -> existing.requireVersion(expectedVersion))
+            .flatMap(existing -> saveAndEmit(...)));
+}
+```
+
+**Contrato HTTP:**
+
+| Situación | Respuesta |
+|---|---|
+| Respuesta con un único plan o agente | header `ETag: "3"` y `"version": 3` en el cuerpo |
+| `PUT` sin `If-Match` | **428** `PRECONDITION_REQUIRED` |
+| `If-Match` que no es una versión (incluido `*`) | **400** `INVALID_INPUT` |
+| `If-Match` con una versión vieja | **409** `CONCURRENT_MODIFICATION` |
+| `If-Match` con la versión vigente | 200 y `ETag` con la versión nueva |
+
+Aplica a `PUT /admin/plans/{id}` y `PUT /admin/agents/{id}`, los dos que reemplazan el
+recurso completo. Para recargar después de un 409 están `GET /admin/plans/{id}` y
+`GET /admin/agents/{id}`, que devuelven cualquier estado con su `ETag`.
+
+**Decisiones:**
+
+- **`If-Match` obligatorio (428).** Si fuera opcional, un cliente que se olvida del
+  header vuelve a tener el bug. El servicio todavía no tiene clientes externos, así que
+  exigirlo ahora es barato.
+- **409 en lugar de 412.** RFC 9110 define 412 *Precondition Failed* para un
+  `If-Match` que no coincide. Elegimos 409 porque el mismo choque también puede
+  detectarlo `@Version` en operaciones sin `If-Match` (publicar, archivar,
+  cambiar el precio), y así el cliente maneja un único código con un único `code`.
+- **La versión vive en el dominio** (`Plan.version`, `Agent.version`) como un dato
+  opaco. El caso de uso necesita compararla; el dominio no sabe que en la base es una
+  columna ni que en HTTP es un `ETag`.
+- **La raíz del plan se guarda primero.** Su `UPDATE` es el que compara la versión: si
+  choca, los precios y features no se tocan, y la transacción del caso de uso revierte
+  todo.
+- **Las demás operaciones no piden `If-Match`** (publicar, archivar, cambiar el
+  precio). No reemplazan el recurso con lo que el cliente vio, pero `@Version` igual
+  las protege de pisarse entre sí en el servidor.
+
+**Optimista vs. pesimista:**
+
+| | Optimista (`@Version`) | Pesimista (`SELECT ... FOR UPDATE`) |
+|---|---|---|
+| Al leer | No bloquea nada | Bloquea la fila hasta el fin de la transacción |
+| Choque | Se detecta al guardar; uno falla y reintenta | El segundo espera a que el primero termine |
+| Sirve para | Ediciones humanas largas, pocos choques | Decisiones cortas dentro de una transacción |
+
+Un bloqueo pesimista no sirve para el caso del `PUT`: no se puede mantener una fila
+bloqueada los minutos que un administrador pasa editando un formulario.
+
+**Preguntas de entrevista:**
+
+- *¿Qué es una actualización perdida?* Dos procesos leen el mismo dato, los dos lo
+  modifican y el segundo en guardar sobrescribe al primero sin saberlo.
+- *¿Por qué `READ COMMITTED` no la evita?* Cada sentencia ve lo confirmado hasta ese
+  momento, pero nada impide que dos transacciones lean lo mismo y escriban después. La
+  decisión se toma con un dato que caducó entre la lectura y la escritura.
+- *¿Cómo detecta Spring Data el choque?* Agrega `AND version = ?` al `UPDATE`. Si
+  actualizó 0 filas, otra transacción cambió la versión y lanza
+  `OptimisticLockingFailureException`.
+- *¿Qué es un ETag y para qué sirve `If-Match`?* El ETag identifica una versión de un
+  recurso. `If-Match` hace la petición condicional: "aplícala solo si el recurso sigue
+  en esta versión". Con `If-None-Match` se hace lo inverso para caché (304).
+- *¿Qué hace el cliente con un 409?* Recarga el recurso, muestra los cambios del otro y
+  decide si vuelve a aplicar los suyos con la versión nueva. Reintentar a ciegas con la
+  versión nueva sería volver a pisar el cambio.
+- *¿Cuándo conviene el bloqueo pesimista?* Cuando los choques son frecuentes y la
+  operación es corta, y reintentar sale más caro que esperar.

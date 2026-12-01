@@ -27,6 +27,17 @@ public class Agent {
     private final Instant createdAt;
     private final Instant updatedAt;
 
+    /** Bloqueo optimista; mismo criterio que Plan. null mientras no se guardó por primera vez. */
+    private final Long version;
+
+    /** Rechaza un cambio calculado sobre una versión que ya no es la vigente. */
+    public Agent requireVersion(long expected) {
+        if (version == null || version != expected) {
+            throw new BusinessException(BusinessException.Type.CONCURRENT_MODIFICATION);
+        }
+        return this;
+    }
+
     /** DRAFT -> PUBLISHED. */
     public Agent publish() {
         return transitionTo(PublicationStatus.PUBLISHED, PublicationStatus.DRAFT);

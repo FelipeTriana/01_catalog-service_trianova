@@ -82,6 +82,32 @@ class AgentUseCaseTest {
     }
 
     @Test
+    void updateAgentWithTheCurrentVersionReplacesItsEditableFields() {
+        when(agentGateway.findById("a1")).thenReturn(Mono.just(draftAgent().toBuilder().version(2L).build()));
+        when(agentGateway.save(any(Agent.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        Agent data = Agent.builder().name("Sales Assistant Pro").description("New").category("SALES").build();
+
+        StepVerifier.create(useCase.updateAgent("a1", 2L, data))
+                .expectNextMatches(a -> a.getName().equals("Sales Assistant Pro")
+                        && a.getDescription().equals("New")
+                        && a.getCategory().equals("SALES")
+                        && a.getSlug().equals("asistente-ventas")
+                        && a.getUpdatedAt() != null)
+                .verifyComplete();
+    }
+
+    @Test
+    void updateAgentWithAStaleVersionFailsWithoutSaving() {
+        when(agentGateway.findById("a1")).thenReturn(Mono.just(draftAgent().toBuilder().version(3L).build()));
+
+        StepVerifier.create(useCase.updateAgent("a1", 2L, Agent.builder().name("Sales Assistant Pro").build()))
+                .expectErrorMatches(e -> isError(e, BusinessException.Type.CONCURRENT_MODIFICATION))
+                .verify();
+
+        verify(agentGateway, never()).save(any());
+    }
+
+    @Test
     void findPublishedAgentByIdReturnsIt() {
         when(agentGateway.findById("a1")).thenReturn(Mono.just(publishedAgent()));
 

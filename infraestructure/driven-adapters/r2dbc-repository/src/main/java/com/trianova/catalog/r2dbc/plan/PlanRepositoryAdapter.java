@@ -2,11 +2,13 @@ package com.trianova.catalog.r2dbc.plan;
 
 import com.trianova.catalog.domain.common.Money;
 import com.trianova.catalog.domain.common.PublicationStatus;
+import com.trianova.catalog.domain.common.ex.BusinessException;
 import com.trianova.catalog.domain.plan.BillingCycle;
 import com.trianova.catalog.domain.plan.Feature;
 import com.trianova.catalog.domain.plan.Plan;
 import com.trianova.catalog.domain.plan.Price;
 import com.trianova.catalog.domain.plan.gateway.PlanGateway;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.r2dbc.core.R2dbcEntityTemplate;
 import org.springframework.stereotype.Repository;
 import reactor.core.publisher.Flux;
@@ -23,10 +25,8 @@ import java.util.UUID;
  *     consistente (upsert de la raíz + "borrar e insertar" los hijos);
  *   - al leer: RE-ENSAMBLAR el Plan completo trayendo las tres partes.
  *
- * Nota de consistencia: la orquestación de guardado toca varias tablas y NO está
- * envuelta en una transacción todavía. Cuando el app-service aporte un
- * ReactiveTransactionManager, save() debe correr dentro de una transacción
- * (TransactionalOperator / @Transactional) para que el borrar-e-insertar sea atómico.
+ * Nota de consistencia: el guardado toca varias tablas. Es atómico porque los casos
+ * de uso lo invocan dentro de TransactionalGateway.inTransaction (bitácora, entrada 25).
  */
 @Repository
 public class PlanRepositoryAdapter implements PlanGateway {
@@ -73,12 +73,19 @@ public class PlanRepositoryAdapter implements PlanGateway {
         return planRepository.deleteByAgentId(agentId);
     }
 
+    /**
+     * La raíz va primero: su UPDATE es el que compara la versión. Si choca, los hijos
+     * no se tocan y el error de dominio revierte la transacción del caso de uso.
+     * Devuelve el plan con la versión nueva que asignó la base.
+     */
     @Override
     public Mono<Plan> save(Plan plan) {
         return upsertRoot(dataFrom(plan))
-                .then(replacePrices(plan))
-                .then(replaceFeatures(plan))
-                .thenReturn(plan);
+                .flatMap(root -> replacePrices(plan)
+                        .then(replaceFeatures(plan))
+                        .thenReturn(plan.toBuilder().version(root.getVersion()).build()))
+                .onErrorMap(OptimisticLockingFailureException.class,
+                        e -> BusinessException.Type.CONCURRENT_MODIFICATION.build());
     }
 
     // --- Orquestación de guardado (multi-tabla) ---
@@ -133,6 +140,7 @@ public class PlanRepositoryAdapter implements PlanGateway {
                 .status(p.getStatus() != null ? p.getStatus().name() : null)
                 .createdAt(p.getCreatedAt())
                 .updatedAt(p.getUpdatedAt())
+                .version(p.getVersion())
                 .build();
     }
 
@@ -147,6 +155,7 @@ public class PlanRepositoryAdapter implements PlanGateway {
                 .features(features)
                 .createdAt(d.getCreatedAt())
                 .updatedAt(d.getUpdatedAt())
+                .version(d.getVersion())
                 .build();
     }
 

@@ -32,6 +32,14 @@
     {
       "key": "draftAgentId",
       "value": ""
+    },
+    {
+      "key": "planETag",
+      "value": ""
+    },
+    {
+      "key": "agentETag",
+      "value": ""
     }
   ],
   "item": [
@@ -392,6 +400,10 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "If-Match",
+                "value": "{{planETag}}"
               }
             ],
             "url": {
@@ -407,7 +419,7 @@
                 "{{planId}}"
               ]
             },
-            "description": "PUT: las features enviadas reemplazan a las actuales. Emite catalog.plan.changed (UPDATED).",
+            "description": "PUT: las features enviadas reemplazan a las actuales. Exige If-Match con la versión que se leyó (el script previo la toma del último ETag del plan). Sin If-Match: 428; con una versión vieja: 409. Emite catalog.plan.changed (UPDATED).",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"name\": \"Pro\",\n  \"description\": \"For growing teams (now with priority support)\",\n  \"features\": [\n    {\n      \"code\": \"CONVERSATIONS\",\n      \"name\": \"Monthly conversations\",\n      \"description\": \"Included conversations per month\",\n      \"limitValue\": \"5000\"\n    },\n    {\n      \"code\": \"CHANNELS\",\n      \"name\": \"Channels\",\n      \"limitValue\": \"WhatsApp, Web\"\n    },\n    {\n      \"code\": \"SUPPORT\",\n      \"name\": \"Priority support\"\n    }\n  ]\n}",
@@ -420,12 +432,55 @@
           },
           "event": [
             {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"planETag\", pm.collectionVariables.get(\"etag:\" + pm.collectionVariables.get(\"planId\")));"
+                ]
+              }
+            },
+            {
               "listen": "test",
               "script": {
                 "type": "text/javascript",
                 "exec": [
                   "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
-                  "pm.test(\"3 features\", () => pm.expect(pm.response.json().features).to.have.length(3));"
+                  "pm.test(\"3 features\", () => pm.expect(pm.response.json().features).to.have.length(3));",
+                  "pm.test(\"Nueva versión en el ETag\", () => pm.expect(pm.response.headers.get(\"ETag\")).to.eql('\"' + pm.response.json().version + '\"'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "[Admin] Ver plan",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/admin/plans/{{planId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "plans",
+                "{{planId}}"
+              ]
+            },
+            "description": "Cualquier estado. Devuelve la versión vigente en el ETag: es lo que se recarga después de un 409."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Trae ETag\", () => pm.expect(pm.response.headers.get(\"ETag\")).to.match(/^\"\\d+\"$/));"
                 ]
               }
             }
@@ -439,6 +494,10 @@
               {
                 "key": "Content-Type",
                 "value": "application/json"
+              },
+              {
+                "key": "If-Match",
+                "value": "{{agentETag}}"
               }
             ],
             "url": {
@@ -462,7 +521,50 @@
                   "language": "json"
                 }
               }
+            },
+            "description": "PUT: exige If-Match con la versión que se leyó (el script previo la toma del último ETag del agente). Sin If-Match: 428; con una versión vieja: 409."
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"agentETag\", pm.collectionVariables.get(\"etag:\" + pm.collectionVariables.get(\"agentId\")));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"name = Sales Assistant Pro\", () => pm.expect(pm.response.json().name).to.eql(\"Sales Assistant Pro\"));"
+                ]
+              }
             }
+          ]
+        },
+        {
+          "name": "[Admin] Ver agente",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/admin/agents/{{agentId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "agents",
+                "{{agentId}}"
+              ]
+            },
+            "description": "Cualquier estado. Devuelve la versión vigente en el ETag."
           },
           "event": [
             {
@@ -471,7 +573,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
-                  "pm.test(\"name = Sales Assistant Pro\", () => pm.expect(pm.response.json().name).to.eql(\"Sales Assistant Pro\"));"
+                  "pm.test(\"Trae ETag\", () => pm.expect(pm.response.headers.get(\"ETag\")).to.match(/^\"\\d+\"$/));"
                 ]
               }
             }
@@ -860,6 +962,104 @@
               }
             }
           ]
+        },
+        {
+          "name": "Editar plan sin If-Match → 428",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/admin/plans/{{planId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "plans",
+                "{{planId}}"
+              ]
+            },
+            "description": "Sin If-Match el servidor no sabe sobre qué versión se calculó el cambio, así que lo rechaza.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Pro\",\n  \"description\": \"Stale edit\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 428\", () => pm.response.to.have.status(428));",
+                  "pm.test(\"code = PRECONDITION_REQUIRED\", () => pm.expect(pm.response.json().code).to.eql(\"PRECONDITION_REQUIRED\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Editar plan con versión vieja → 409",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "If-Match",
+                "value": "\"0\""
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/admin/plans/{{planId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "plans",
+                "{{planId}}"
+              ]
+            },
+            "description": "La carpeta 1 ya cambió el plan varias veces, así que la versión 0 está vieja: actualización perdida evitada.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Pro\",\n  \"description\": \"Stale edit\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 409\", () => pm.response.to.have.status(409));",
+                  "pm.test(\"code = CONCURRENT_MODIFICATION\", () => pm.expect(pm.response.json().code).to.eql(\"CONCURRENT_MODIFICATION\"));"
+                ]
+              }
+            }
+          ]
         }
       ]
     },
@@ -1147,6 +1347,22 @@
           ]
         }
       ]
+    }
+  ],
+  "event": [
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Every response with a single plan or agent carries its version in the ETag header.",
+          "// Store it by id so the PUT requests can send it back in If-Match.",
+          "const etag = pm.response.headers.get(\"ETag\");",
+          "if (etag) {",
+          "    pm.collectionVariables.set(\"etag:\" + pm.response.json().id, etag);",
+          "}"
+        ]
+      }
     }
   ]
 }

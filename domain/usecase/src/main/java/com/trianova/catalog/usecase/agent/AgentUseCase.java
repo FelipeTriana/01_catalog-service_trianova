@@ -59,8 +59,15 @@ public class AgentUseCase {
                         .build())));
     }
 
-    public Mono<Agent> updateAgent(String id, Agent data) {
+    /** Detalle para administración: cualquier estado, con su versión vigente. */
+    public Mono<Agent> findAgent(String id) {
+        return findExisting(id);
+    }
+
+    /** Mismo contrato que PlanUseCase.updatePlan: expectedVersion evita la actualización perdida. */
+    public Mono<Agent> updateAgent(String id, long expectedVersion, Agent data) {
         return findExisting(id)
+                .map(existing -> existing.requireVersion(expectedVersion))
                 .flatMap(existing -> agentGateway.save(existing.toBuilder()
                         .name(data.getName())
                         .description(data.getDescription())

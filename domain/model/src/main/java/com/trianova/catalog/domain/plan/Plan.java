@@ -37,6 +37,23 @@ public class Plan {
     private final Instant createdAt;
     private final Instant updatedAt;
 
+    /**
+     * Bloqueo optimista: número de versión que la persistencia incrementa en cada
+     * actualización. null mientras el plan no se guardó por primera vez.
+     */
+    private final Long version;
+
+    /**
+     * Rechaza un cambio calculado sobre una versión que ya no es la vigente (alguien
+     * guardó en el medio). Así un cambio viejo no pisa en silencio a uno más nuevo.
+     */
+    public Plan requireVersion(long expected) {
+        if (version == null || version != expected) {
+            throw new BusinessException(BusinessException.Type.CONCURRENT_MODIFICATION);
+        }
+        return this;
+    }
+
     /** DRAFT -> PUBLISHED. No se publica sin al menos un precio válido. */
     public Plan publish() {
         if (status != PublicationStatus.DRAFT) {

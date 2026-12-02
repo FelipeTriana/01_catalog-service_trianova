@@ -23,6 +23,7 @@ import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitAdmin;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.data.r2dbc.core.R2dbcEntityTemplate;
+import org.springframework.r2dbc.connection.R2dbcTransactionManager;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.RabbitMQContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -31,12 +32,15 @@ import reactor.test.StepVerifier;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 /**
  * Recorrido completo del outbox contra PostgreSQL y RabbitMQ reales:
@@ -58,6 +62,7 @@ class OutboxIT {
     static CachingConnectionFactory rabbitConnections;
     static RabbitTemplate rabbitTemplate;
     static RabbitAdmin admin;
+    static R2dbcTransactionManager transactionManager;
 
     final ObjectMapper mapper = new ObjectMapper();
     OutboxRepository outbox;
@@ -74,6 +79,7 @@ class OutboxIT {
         template = new R2dbcEntityTemplate(ConnectionFactories.get("r2dbc:postgresql://"
                 + POSTGRES.getUsername() + ":" + POSTGRES.getPassword() + "@"
                 + POSTGRES.getHost() + ":" + POSTGRES.getFirstMappedPort() + "/" + POSTGRES.getDatabaseName()));
+        transactionManager = new R2dbcTransactionManager(template.getDatabaseClient().getConnectionFactory());
 
         rabbitConnections = new CachingConnectionFactory(RABBIT.getHost(), RABBIT.getAmqpPort());
         rabbitConnections.setUsername(RABBIT.getAdminUsername());
@@ -99,7 +105,7 @@ class OutboxIT {
         admin.purgeQueue(QUEUE, false);
         outbox = new OutboxRepository(template);
         publisher = new OutboxEventPublisher(outbox, mapper);
-        relay = new OutboxRelay(outbox, new RabbitEventSender(rabbitTemplate, EXCHANGE), 100);
+        relay = new OutboxRelay(outbox, new RabbitEventSender(rabbitTemplate, EXCHANGE), transactionManager, 100);
     }
 
     private static PlanChanged planChanged(String eventId, Instant at, PlanChanged.ChangeType type) {
@@ -163,5 +169,65 @@ class OutboxIT {
             received.add(message.getMessageProperties().getMessageId());
         }
         assertEquals(List.of("e-1", "e-2", "e-3"), received);
+    }
+
+    /**
+     * Dos instancias del servicio, cada una con su relay sobre la misma tabla (bitácora,
+     * entrada 28). Un trigger demora 1,5 s el "marcar como publicado", así el segundo
+     * relay siempre consulta mientras el primero todavía no terminó con la fila.
+     */
+    @Test
+    void twoRelaysRunningAtOnceSendEachEventOnlyOnce() {
+        publisher.publish(planChanged("e-once", Instant.now(), PlanChanged.ChangeType.CREATED)).block();
+        OutboxRelay otherInstance = new OutboxRelay(outbox, new RabbitEventSender(rabbitTemplate, EXCHANGE), transactionManager, 100);
+        var db = template.getDatabaseClient();
+        try {
+            db.sql("CREATE FUNCTION slow_publish() RETURNS trigger AS $$ BEGIN "
+                    + "PERFORM pg_sleep(1.5); RETURN NEW; END $$ LANGUAGE plpgsql").then().block();
+            db.sql("CREATE TRIGGER slow_publish BEFORE UPDATE ON outbox FOR EACH ROW EXECUTE FUNCTION slow_publish()")
+                    .then().block();
+
+            CompletableFuture<Long> first = relay.publishPending().toFuture();
+            sleep(300);
+            CompletableFuture<Long> second = otherInstance.publishPending().toFuture();
+            first.join();
+            second.join();
+        } finally {
+            db.sql("DROP TRIGGER IF EXISTS slow_publish ON outbox").then().block();
+            db.sql("DROP FUNCTION IF EXISTS slow_publish()").then().block();
+        }
+
+        assertNotNull(rabbitTemplate.receive(QUEUE, 5000), "the event never reached the queue");
+        assertNull(rabbitTemplate.receive(QUEUE, 1000), "the same event was sent twice");
+        StepVerifier.create(outbox.findPending(10)).verifyComplete();
+    }
+
+    /**
+     * Más pendientes que lo que concatMap pide por adelantado (32). El lock, la lectura y
+     * las marcas comparten la conexión de la transacción: si el SELECT siguiera abierto
+     * mientras se envía, el primer UPDATE nunca saldría y el relay se colgaría con el lock.
+     */
+    @Test
+    void aBatchLargerThanTheReactorPrefetchIsSentCompletely() {
+        Instant t0 = Instant.parse("2026-10-30T15:00:00Z");
+        for (int i = 0; i < 40; i++) {
+            publisher.publish(planChanged("e-bulk-" + i, t0.plusSeconds(i), PlanChanged.ChangeType.UPDATED)).block();
+        }
+
+        StepVerifier.create(relay.publishPending())
+                .expectNext(40L)
+                .expectComplete()
+                .verify(Duration.ofSeconds(30));
+
+        StepVerifier.create(outbox.findPending(100)).verifyComplete();
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 }

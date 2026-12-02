@@ -40,6 +40,9 @@ Exchange topic `trianova.events`. Contrato JSON en `EventContract` (versión 1).
 Entrega **al menos una vez**: los consumidores deben descartar duplicados por `eventId`
 (también viaja como `messageId` del mensaje AMQP).
 
+Con varias instancias, en cada vuelta un solo relay envía (advisory lock de PostgreSQL):
+los eventos no se duplican por concurrencia y llegan en el orden en que ocurrieron.
+
 Configuración:
 
 | Propiedad | Default | Uso |
@@ -111,4 +114,4 @@ Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [x] Transacciones: cada cambio y su evento en el outbox se confirman o se revierten juntos.
 - [x] Concurrencia: bloqueo optimista con `@Version` e `If-Match` (sin actualizaciones perdidas).
 - [x] Concurrencia: bloqueo pesimista del agente al validar sus planes publicados (sin *write skew*).
-- [ ] Concurrencia: `SKIP LOCKED` en el relay.
+- [x] Concurrencia: un solo relay activo con advisory lock (sin envíos duplicados entre instancias).

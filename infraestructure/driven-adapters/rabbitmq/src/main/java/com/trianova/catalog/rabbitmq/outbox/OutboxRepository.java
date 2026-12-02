@@ -37,6 +37,18 @@ public class OutboxRepository {
                 .then();
     }
 
+    /**
+     * Intenta tomar el lock del relay para la transacción actual, sin esperar. PostgreSQL
+     * se lo da a una sola transacción a la vez en toda la base: con varias instancias del
+     * servicio, solo un relay envía en cada vuelta (bitácora, entrada 28). Se libera solo
+     * al terminar la transacción, también si la conexión se corta.
+     */
+    public Mono<Boolean> tryAcquireRelayLock() {
+        return db.sql("SELECT pg_try_advisory_xact_lock(hashtext('catalog-service.outbox-relay')) AS acquired")
+                .map((row, meta) -> row.get("acquired", Boolean.class))
+                .one();
+    }
+
     /** Las más antiguas primero: el orden de envío respeta el orden en que ocurrieron. */
     public Flux<OutboxMessage> findPending(int limit) {
         return db.sql("""

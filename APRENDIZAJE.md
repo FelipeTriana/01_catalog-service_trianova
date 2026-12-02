@@ -33,6 +33,7 @@
 25. [Atomicidad con `TransactionalOperator`: el cambio y su evento, todo o nada](#25-atomicidad-con-transactionaloperator-el-cambio-y-su-evento-todo-o-nada)
 26. [Actualización perdida: bloqueo optimista con `@Version`, ETag e `If-Match`](#26-actualización-perdida-bloqueo-optimista-con-version-etag-e-if-match)
 27. [Invariante entre filas: *write skew* y `SELECT ... FOR UPDATE`](#27-invariante-entre-filas-write-skew-y-select--for-update)
+28. [Varias instancias y un solo relay: advisory lock de PostgreSQL](#28-varias-instancias-y-un-solo-relay-advisory-lock-de-postgresql)
 
 ---
 
@@ -1089,3 +1090,141 @@ transactions.inTransaction(agentGateway.findByIdForUpdate(id)
 - *¿Qué pasa con lo que leíste antes de tomar el bloqueo?* Puede estar viejo: otra
   transacción pudo cambiarlo mientras esperabas. Lo que se usa para decidir o guardar se
   vuelve a leer con el bloqueo tomado.
+
+---
+
+## 28. Varias instancias y un solo relay: advisory lock de PostgreSQL
+
+**Bug reproducido:** con dos instancias del servicio, cada una tiene su propio relay
+(entrada 24) leyendo la **misma** tabla `outbox`. Las dos preguntan "¿qué hay
+pendiente?" y, si la segunda pregunta antes de que la primera marque la fila, las dos
+mandan el mismo evento:
+
+```
+Relay A: lee e1 pendiente -> lo envía -> (todavía no lo marcó)
+Relay B: lee e1 pendiente -> lo envía otra vez
+RabbitMQ: dos mensajes con el mismo messageId; en outbox, una sola fila
+```
+
+**Cómo se reproduce:** a mano, con dos instancias (puertos 8080 y 8081), un trigger que
+demora 5 s el `UPDATE` de `outbox` y una cola de prueba enlazada a `trianova.events` con
+`#`. En automático, en `OutboxIT.twoRelaysRunningAtOnceSendEachEventOnlyOnce`: dos
+`OutboxRelay` sobre la misma base, el segundo 300 ms después, y se verifica que llegue
+un solo mensaje.
+
+**Dos soluciones posibles y por qué elegimos una:**
+
+| | `SELECT ... FOR UPDATE SKIP LOCKED` | Un solo relay (`pg_try_advisory_xact_lock`) |
+|---|---|---|
+| Cómo funciona | Cada relay bloquea las filas que toma; los demás las saltean y toman otras | En cada vuelta un solo relay obtiene el lock y envía; los demás se saltean la vuelta |
+| Duplicados por concurrencia | No | No |
+| Orden de los eventos | **Se puede romper**: B envía un evento nuevo mientras A todavía envía uno anterior | Se mantiene |
+| Envío en paralelo | Sí | No |
+
+Elegimos el relay único porque el servicio promete orden
+(`eventsArriveInTheOrderTheyOccurred`) y el volumen de un catálogo es bajo. Con
+`SKIP LOCKED`, un consumidor que aplica los eventos en el orden de llegada podría quedarse
+con un precio viejo o un estado equivocado. Las fechas (`occurredAt`) no cambian; cambia
+el orden de llegada. Si un día el volumen lo pide, se puede pasar a `SKIP LOCKED`
+agregando al contrato un número de versión por plan para que los consumidores ordenen.
+
+**Cómo se coordinan instancias que no se conocen.** Las instancias no se comunican entre
+sí: comparten la base. `pg_try_advisory_xact_lock(clave)` es un lock **con nombre**, no
+atado a ninguna fila, que PostgreSQL le da a una sola transacción a la vez:
+
+```
+Vuelta de A                                Vuelta de B
+BEGIN                                      BEGIN
+pg_try_advisory_xact_lock -> true          pg_try_advisory_xact_lock -> false
+lee pendientes, envía, marca               COMMIT, envió 0 (reintenta en 2 s)
+COMMIT -> libera el lock
+```
+
+- `try`: no espera. Si otro lo tiene, responde `false` al instante y no se queda esperando.
+- `xact`: se libera solo al terminar la transacción (COMMIT, ROLLBACK o conexión caída).
+  Si A muere a mitad del lote, B toma el lock en la vuelta siguiente.
+- La clave sale de `hashtext('catalog-service.outbox-relay')`: un nombre legible en lugar
+  de un número mágico. Otro servicio en la misma base debe usar otro nombre.
+
+```java
+public Mono<Long> publishPending() {
+    return Mono.defer(() -> {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        return outbox.tryAcquireRelayLock()
+                .flatMap(acquired -> acquired ? sendBatch(failure) : Mono.just(0L))
+                .as(transactions::transactional)
+                .flatMap(sent -> failure.get() == null ? Mono.just(sent) : Mono.error(failure.get()));
+    });
+}
+```
+
+**El detalle de `onErrorResume`: PostgreSQL y RabbitMQ no comparten transacción.** El lock
+vive lo que dura la transacción, así que el lote entero (lock, lectura, envíos y marcas)
+corre en una. `TransactionalOperator` decide solo por cómo termina el flujo: normal ->
+COMMIT, con error -> ROLLBACK. Si el lote es e1, e2, e3 y falla el envío de e2:
+
+| | Sin `onErrorResume` | Con `onErrorResume` |
+|---|---|---|
+| Fin del flujo | con error -> ROLLBACK | normal -> COMMIT |
+| e1 | se **desmarca** (`published_at` vuelve a `NULL`) aunque RabbitMQ ya lo tiene | queda marcado |
+| Vuelta siguiente | envía e1 **otra vez**, e2, e3 | envía e2, e3 |
+
+Un ROLLBACK deshace el `UPDATE` en la base, pero no puede "desenviar" lo que RabbitMQ ya
+confirmó. Por eso `onErrorResume` guarda el error aparte, deja terminar el flujo normal
+para que se confirme lo ya enviado, y relanza el error después del COMMIT para que el
+scheduler lo registre. e3 nunca se intenta: el orden se mantiene.
+
+**Lo que ninguna versión puede evitar.** Si el proceso muere después de que RabbitMQ
+confirmó e1 y antes del COMMIT, al reiniciar e1 sigue pendiente y se reenvía. No existe un
+paso indivisible que abarque "enviar a RabbitMQ" y "marcar en PostgreSQL". Invertir el
+orden (marcar y después enviar) sería peor: un crash en el medio **perdería** el evento.
+El outbox elige duplicar antes que perder; por eso la garantía es **al menos una vez** y
+los consumidores deben ser idempotentes (descartar por `eventId`).
+
+**La trampa que encontró la verificación: leer todo el lote antes de escribir.** La
+primera versión enviaba directo desde el `SELECT` (`findPending(...).concatMap(...)`). Con
+32 o más pendientes, el relay se colgaba para siempre, con el lock tomado, y ninguna
+instancia volvía a enviar nada, sin un solo error en el log:
+
+```
+Dentro de la transacción hay UNA conexión:
+  SELECT (devuelve 40 filas)  -> concatMap pide 32 por adelantado y procesa la primera
+  UPDATE de la fila 1         -> espera a que la conexión termine el SELECT
+  el SELECT espera a que concatMap pida más filas
+  concatMap pide más solo cuando termina el UPDATE      => espera circular
+```
+
+Antes no pasaba porque cada sentencia tomaba su propia conexión del pool. La solución es
+`collectList()`: se lee el lote completo (hasta `batch-size`, 100), el `SELECT` termina y
+recién ahí se envía y se marca. Lo cubre `OutboxIT.aBatchLargerThanTheReactorPrefetchIsSentCompletely`
+con 40 pendientes. Los tests con mocks (`Flux.just(...)`) no podían detectarlo: hace falta
+la base real y más filas que el *prefetch* del operador.
+
+**Costo:** la transacción queda abierta mientras se envía a RabbitMQ y ocupa una conexión
+de la base. Normalmente son milisegundos; el peor caso es el timeout de confirmación (10 s)
+por mensaje. Es una sola conexión y solo en la instancia que tiene el lock. Además, si la
+app se apaga a mitad de un lote, la transacción se cancela con ROLLBACK y se reenvía ese
+lote al volver: sigue siendo "al menos una vez", y se acota con el apagado ordenado
+pendiente.
+
+**Preguntas de entrevista:**
+
+- *¿Cómo coordinás varias instancias sin que se hablen?* A través de un recurso compartido
+  que garantice exclusión: acá, un advisory lock de PostgreSQL. Otras opciones son un lock
+  en Redis o una elección de líder (ZooKeeper, Kubernetes Lease).
+- *¿Qué es un advisory lock?* Un lock con nombre que la aplicación pide y PostgreSQL
+  administra, sin relación con ninguna fila. `pg_try_*` no espera; `*_xact_*` se libera al
+  terminar la transacción.
+- *¿`SKIP LOCKED` o un solo consumidor?* `SKIP LOCKED` reparte el trabajo y escala, pero
+  pierde el orden global. Un consumidor único conserva el orden y no escala. Depende de si
+  los consumidores toleran desorden.
+- *¿Por qué el outbox es "al menos una vez" y no "exactamente una vez"?* Porque la base y
+  el broker no comparten transacción: siempre hay un instante entre enviar y marcar. Se
+  completa con consumidores idempotentes.
+- *¿Qué hace `concatMap` y en qué se diferencia de `flatMap`?* Procesa los elementos de a
+  uno y espera a que termine cada operación antes de empezar la siguiente, así que mantiene
+  el orden. `flatMap` las lanza en paralelo y pueden terminar en cualquier orden.
+- *¿Por qué no conviene escribir mientras leés un resultado en la misma transacción
+  reactiva?* Porque hay una sola conexión: el `SELECT` en streaming la ocupa hasta que se
+  consuman sus filas, y el `UPDATE` queda esperando detrás. Se lee el lote acotado completo
+  (`collectList`) y después se escribe.

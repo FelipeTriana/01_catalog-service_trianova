@@ -21,7 +21,7 @@ domain/
 infraestructure/
   entry-points/reactive-web/   # Controllers REST, DTOs y errores RFC 7807.
   driven-adapters/
-    r2dbc-repository/          # Persistencia reactiva en PostgreSQL (migraciones V1 y V2).
+    r2dbc-repository/          # Persistencia reactiva en PostgreSQL (migraciones V1, V2 y V4).
     rabbitmq/                  # Eventos vía Transactional Outbox (migración V3) + relay a RabbitMQ.
     security/                  # Resource server que valida el JWT de Keycloak (próximo paso).
   helpers/r2dbc-commons/       # AdapterOperations reactivo.
@@ -40,6 +40,9 @@ Exchange topic `trianova.events`. Contrato JSON en `EventContract` (versión 1).
 Entrega **al menos una vez**: los consumidores deben descartar duplicados por `eventId`
 (también viaja como `messageId` del mensaje AMQP).
 
+Con varias instancias, en cada vuelta un solo relay envía (advisory lock de PostgreSQL):
+los eventos no se duplican por concurrencia y llegan en el orden en que ocurrieron.
+
 Configuración:
 
 | Propiedad | Default | Uso |
@@ -52,13 +55,31 @@ Configuración:
 
 **Regla de oro:** las dependencias apuntan siempre hacia adentro (hacia el dominio).
 
+## Edición concurrente (ETag / If-Match)
+
+Cada respuesta con un único plan o agente trae su versión en el header `ETag` (y en el
+campo `version`). Los `PUT /api/v1/admin/plans/{id}` y `PUT /api/v1/admin/agents/{id}`
+reemplazan el recurso completo, así que exigen devolverla en `If-Match`:
+
+| Caso | Respuesta |
+|---|---|
+| Sin `If-Match` | 428 `PRECONDITION_REQUIRED` |
+| Versión vieja (alguien guardó antes) | 409 `CONCURRENT_MODIFICATION`: recargar con `GET /api/v1/admin/plans/{id}` o `GET /api/v1/admin/agents/{id}` |
+| Versión vigente | 200 con el `ETag` nuevo |
+
+La regla "un agente publicado conserva al menos un plan publicado" también se respeta
+con administradores simultáneos: archivar un plan, publicar o restaurar un agente
+bloquean la fila del agente (`SELECT ... FOR UPDATE`) antes de validarla. Si dos
+archivan a la vez los dos últimos planes publicados, uno recibe 200 y el otro 409
+`AGENT_HAS_NO_PUBLISHED_PLAN`.
+
 ## Correr el servicio
 
 ```bash
 # Infraestructura local: PostgreSQL 16 y RabbitMQ (consola en http://localhost:15672, guest/guest)
 docker compose up -d
 
-# Arranca en http://localhost:8080; Flyway aplica V1..V3 al iniciar
+# Arranca en http://localhost:8080; Flyway aplica V1..V4 al iniciar
 ./gradlew :applications-app-service:bootRun
 
 # Salud
@@ -90,4 +111,7 @@ Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [x] Adaptadores: REST, R2DBC, RabbitMQ (Outbox).
 - [ ] Seguridad (JWT de Keycloak).
 - [x] app-service: arranque, wiring, configuración y docker-compose (prueba de humo HTTP → outbox → RabbitMQ).
-- [ ] Transacciones (el Outbox necesita la transacción para ser atómico) y concurrencia (`@Version`, `SKIP LOCKED`).
+- [x] Transacciones: cada cambio y su evento en el outbox se confirman o se revierten juntos.
+- [x] Concurrencia: bloqueo optimista con `@Version` e `If-Match` (sin actualizaciones perdidas).
+- [x] Concurrencia: bloqueo pesimista del agente al validar sus planes publicados (sin *write skew*).
+- [x] Concurrencia: un solo relay activo con advisory lock (sin envíos duplicados entre instancias).

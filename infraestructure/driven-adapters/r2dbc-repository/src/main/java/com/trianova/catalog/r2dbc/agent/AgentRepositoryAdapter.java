@@ -3,7 +3,9 @@ package com.trianova.catalog.r2dbc.agent;
 import com.trianova.catalog.domain.agent.Agent;
 import com.trianova.catalog.domain.agent.gateway.AgentGateway;
 import com.trianova.catalog.domain.common.PublicationStatus;
+import com.trianova.catalog.domain.common.ex.BusinessException;
 import com.trianova.catalog.r2dbc.commons.AdapterOperations;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.r2dbc.core.R2dbcEntityTemplate;
 import org.springframework.stereotype.Repository;
 import reactor.core.publisher.Flux;
@@ -31,6 +33,11 @@ public class AgentRepositoryAdapter
     }
 
     @Override
+    public Mono<Agent> findByIdForUpdate(String id) {
+        return mapOne(repository.findByIdForUpdate(id));
+    }
+
+    @Override
     public Mono<Agent> findBySlug(String slug) {
         return mapOne(repository.findBySlug(slug));
     }
@@ -45,9 +52,12 @@ public class AgentRepositoryAdapter
         return super.findAll();
     }
 
+    /** Traduce el choque de versiones de Spring Data al error de dominio, igual que PlanRepositoryAdapter. */
     @Override
     public Mono<Agent> save(Agent agent) {
-        return super.save(agent);
+        return super.save(agent)
+                .onErrorMap(OptimisticLockingFailureException.class,
+                        e -> BusinessException.Type.CONCURRENT_MODIFICATION.build());
     }
 
     static AgentData dataFrom(Agent a) {
@@ -60,6 +70,7 @@ public class AgentRepositoryAdapter
                 .status(a.getStatus() != null ? a.getStatus().name() : null)
                 .createdAt(a.getCreatedAt())
                 .updatedAt(a.getUpdatedAt())
+                .version(a.getVersion())
                 .build();
     }
 
@@ -73,6 +84,7 @@ public class AgentRepositoryAdapter
                 .status(d.getStatus() != null ? PublicationStatus.valueOf(d.getStatus()) : null)
                 .createdAt(d.getCreatedAt())
                 .updatedAt(d.getUpdatedAt())
+                .version(d.getVersion())
                 .build();
     }
 }

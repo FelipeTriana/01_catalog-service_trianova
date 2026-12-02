@@ -5,6 +5,7 @@ import com.trianova.catalog.domain.agent.gateway.AgentGateway;
 import com.trianova.catalog.domain.common.PublicationStatus;
 import com.trianova.catalog.domain.common.event.EventPublisher;
 import com.trianova.catalog.domain.common.ex.BusinessException;
+import com.trianova.catalog.domain.common.gateway.TransactionalGateway;
 import com.trianova.catalog.domain.plan.Plan;
 import com.trianova.catalog.domain.plan.event.PlanChanged;
 import com.trianova.catalog.domain.plan.gateway.PlanGateway;
@@ -28,6 +29,7 @@ public class AgentUseCase {
     private final AgentGateway agentGateway;
     private final PlanGateway planGateway;
     private final EventPublisher eventPublisher;
+    private final TransactionalGateway transactions;
 
     public Flux<Agent> findPublishedAgents() {
         return agentGateway.findByStatus(PublicationStatus.PUBLISHED);
@@ -57,8 +59,15 @@ public class AgentUseCase {
                         .build())));
     }
 
-    public Mono<Agent> updateAgent(String id, Agent data) {
+    /** Detalle para administración: cualquier estado, con su versión vigente. */
+    public Mono<Agent> findAgent(String id) {
+        return findExisting(id);
+    }
+
+    /** Mismo contrato que PlanUseCase.updatePlan: expectedVersion evita la actualización perdida. */
+    public Mono<Agent> updateAgent(String id, long expectedVersion, Agent data) {
         return findExisting(id)
+                .map(existing -> existing.requireVersion(expectedVersion))
                 .flatMap(existing -> agentGateway.save(existing.toBuilder()
                         .name(data.getName())
                         .description(data.getDescription())
@@ -86,19 +95,23 @@ public class AgentUseCase {
 
     /**
      * Solo un DRAFT se elimina, junto con todos sus planes: el agente nunca fue
-     * público, así que ningún cliente pudo suscribirse a ellos. Primero los planes
-     * y luego el agente: si algo falla a mitad, queda un DRAFT con menos planes
-     * (estado válido) y no planes huérfanos. Reintentar completa la operación.
-     * Al final emite DELETED por cada plan borrado: los consumidores recibieron su CREATED.
+     * público, así que ningún cliente pudo suscribirse a ellos. Borrar los planes,
+     * borrar el agente y emitir un DELETED por cada plan (los consumidores recibieron
+     * su CREATED) corre en una sola transacción: si algo falla, no se borra nada.
+     *
+     * Bloquea el agente antes de borrar sus planes para respetar el mismo orden que
+     * archivePlan (agente, después planes). Con órdenes cruzados, los dos podrían
+     * esperarse mutuamente (deadlock).
      */
     public Mono<Void> deleteAgent(String id) {
-        return findExisting(id)
+        return transactions.inTransaction(agentGateway.findByIdForUpdate(id)
+                .switchIfEmpty(Mono.error(BusinessException.Type.AGENT_NOT_FOUND.defer()))
                 .filter(Agent::isDeletable)
                 .switchIfEmpty(Mono.error(BusinessException.Type.CANNOT_DELETE_NON_DRAFT.defer()))
                 .flatMap(agent -> planGateway.findByAgentId(id).collectList())
                 .flatMap(plans -> planGateway.deleteByAgentId(id)
                         .then(Mono.defer(() -> agentGateway.deleteById(id)))
-                        .then(Mono.defer(() -> emitDeleted(plans))));
+                        .then(Mono.defer(() -> emitDeleted(plans)))));
     }
 
     private Mono<Void> emitDeleted(List<Plan> plans) {
@@ -110,15 +123,20 @@ public class AgentUseCase {
     /**
      * Valida primero el estado (la transición lanza INVALID_STATE_TRANSITION) y
      * después la invariante "un agente publicado tiene al menos un plan publicado".
+     *
+     * Corre en una transacción y bloquea el agente antes de contar sus planes, igual
+     * que archivePlan (bitácora, entrada 27): así no se puede publicar el agente
+     * mientras otro administrador archiva su último plan publicado.
      */
     private Mono<Agent> transitionRequiringPublishedPlan(String id, UnaryOperator<Agent> transition) {
-        return findExisting(id)
+        return transactions.inTransaction(agentGateway.findByIdForUpdate(id)
+                .switchIfEmpty(Mono.error(BusinessException.Type.AGENT_NOT_FOUND.defer()))
                 .map(transition)
                 .flatMap(next -> planGateway.findPublishedByAgentId(id)
                         .hasElements()
                         .flatMap(hasPublishedPlan -> Boolean.TRUE.equals(hasPublishedPlan)
                                 ? agentGateway.save(next)
-                                : Mono.<Agent>error(BusinessException.Type.AGENT_HAS_NO_PUBLISHED_PLAN.defer())));
+                                : Mono.<Agent>error(BusinessException.Type.AGENT_HAS_NO_PUBLISHED_PLAN.defer()))));
     }
 
     private Mono<Agent> findExisting(String id) {

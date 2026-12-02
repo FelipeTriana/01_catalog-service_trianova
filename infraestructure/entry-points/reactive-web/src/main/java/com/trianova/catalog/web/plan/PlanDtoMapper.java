@@ -68,7 +68,8 @@ final class PlanDtoMapper {
                 plan.getPrices().stream().map(PlanDtoMapper::toPriceResponse).toList(),
                 plan.getFeatures().stream().map(PlanDtoMapper::toFeatureResponse).toList(),
                 plan.getCreatedAt(),
-                plan.getUpdatedAt());
+                plan.getUpdatedAt(),
+                plan.getVersion());
     }
 
     static PriceResponse toPriceResponse(Price price) {

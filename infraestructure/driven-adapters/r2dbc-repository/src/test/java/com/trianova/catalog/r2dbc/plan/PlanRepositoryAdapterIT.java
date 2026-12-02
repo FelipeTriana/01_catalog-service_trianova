@@ -2,6 +2,7 @@ package com.trianova.catalog.r2dbc.plan;
 
 import com.trianova.catalog.domain.common.Money;
 import com.trianova.catalog.domain.common.PublicationStatus;
+import com.trianova.catalog.domain.common.ex.BusinessException;
 import com.trianova.catalog.domain.plan.BillingCycle;
 import com.trianova.catalog.domain.plan.Feature;
 import com.trianova.catalog.domain.plan.Plan;
@@ -22,6 +23,8 @@ import reactor.test.StepVerifier;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * Prueba de integración del adaptador del agregado Plan contra un PostgreSQL real
@@ -119,6 +122,46 @@ class PlanRepositoryAdapterIT {
         // Sin filas huérfanas en la tabla prices.
         StepVerifier.create(priceRepository.findByPlanId("p2").count())
                 .expectNext(1L)
+                .verifyComplete();
+    }
+
+    @Test
+    void insertStartsAtVersionZeroAndEachUpdateIncrementsIt() {
+        PlanRepositoryAdapter adapter = adapter();
+        Plan inserted = adapter.save(plan("lock-p1", "lock-agent-1", PublicationStatus.DRAFT,
+                List.of(price("29.00", "USD", BillingCycle.MONTHLY)))).block();
+        assertEquals(0L, inserted.getVersion());
+
+        StepVerifier.create(adapter.save(inserted.toBuilder().name("Renamed").build()))
+                .expectNextMatches(r -> r.getVersion() == 1L)
+                .verifyComplete();
+        StepVerifier.create(adapter.findById("lock-p1"))
+                .expectNextMatches(r -> r.getVersion() == 1L && r.getName().equals("Renamed"))
+                .verifyComplete();
+    }
+
+    /**
+     * Dos copias leídas en la misma versión: la primera guarda, la segunda choca. El
+     * UPDATE de la raíz va primero, así que los hijos de la copia vieja no se escriben.
+     */
+    @Test
+    void savingAStaleCopyFailsWithConcurrentModificationAndKeepsTheNewerChange() {
+        PlanRepositoryAdapter adapter = adapter();
+        Plan original = adapter.save(plan("lock-p2", "lock-agent-2", PublicationStatus.DRAFT,
+                List.of(price("29.00", "USD", BillingCycle.MONTHLY)))).block();
+        Plan first = original.toBuilder().name("First").build();
+        Plan stale = original.changePrice(price("99.00", "USD", BillingCycle.MONTHLY));
+
+        adapter.save(first).block();
+
+        StepVerifier.create(adapter.save(stale))
+                .expectErrorMatches(e -> e instanceof BusinessException be
+                        && be.getType() == BusinessException.Type.CONCURRENT_MODIFICATION)
+                .verify();
+        StepVerifier.create(adapter.findById("lock-p2"))
+                .expectNextMatches(r -> r.getName().equals("First")
+                        && r.getVersion() == 1L
+                        && r.getPrices().get(0).amount().amount().compareTo(new BigDecimal("29.00")) == 0)
                 .verifyComplete();
     }
 

@@ -1,6 +1,7 @@
 package com.trianova.catalog.web.error;
 
 import com.trianova.catalog.domain.common.ex.BusinessException;
+import com.trianova.catalog.web.common.PreconditionRequiredException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
@@ -47,6 +48,13 @@ public class GlobalErrorHandler extends ResponseEntityExceptionHandler {
         return problem(HttpStatus.BAD_REQUEST, ex.getMessage(), "INVALID_INPUT");
     }
 
+    /** 428: el PUT no dijo sobre qué versión trabajó (ver ETags). */
+    @ExceptionHandler(PreconditionRequiredException.class)
+    public ResponseEntity<ProblemDetail> handlePreconditionRequired(PreconditionRequiredException ex) {
+        LOG.warn("Request rejected: missing If-Match");
+        return problem(HttpStatus.PRECONDITION_REQUIRED, ex.getMessage(), "PRECONDITION_REQUIRED");
+    }
+
     /** Último recurso: nunca se expone el mensaje interno, solo se registra. */
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ProblemDetail> handleUnexpected(Exception ex) {
@@ -78,7 +86,8 @@ public class GlobalErrorHandler extends ResponseEntityExceptionHandler {
                  PLAN_HAS_NO_VALID_PRICE,
                  AGENT_HAS_NO_PUBLISHED_PLAN,
                  INVALID_STATE_TRANSITION,
-                 CANNOT_DELETE_NON_DRAFT -> HttpStatus.CONFLICT;
+                 CANNOT_DELETE_NON_DRAFT,
+                 CONCURRENT_MODIFICATION -> HttpStatus.CONFLICT;
             case INVALID_PRICE -> HttpStatus.UNPROCESSABLE_ENTITY;
         };
     }

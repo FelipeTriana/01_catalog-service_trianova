@@ -5,6 +5,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
+import org.springframework.data.annotation.Version;
 import org.springframework.data.relational.core.mapping.Column;
 import org.springframework.data.relational.core.mapping.Table;
 
@@ -36,4 +37,12 @@ public class PlanData {
 
     @Column("updated_at")
     private Instant updatedAt;
+
+    /**
+     * Bloqueo optimista de Spring Data: el INSERT la inicia en 0 y cada UPDATE agrega
+     * "WHERE version = ?" y la incrementa. Si no actualizó ninguna fila, otro guardó
+     * antes y se lanza OptimisticLockingFailureException.
+     */
+    @Version
+    private Long version;
 }

@@ -5,6 +5,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
+import org.springframework.data.annotation.Version;
 import org.springframework.data.relational.core.mapping.Column;
 import org.springframework.data.relational.core.mapping.Table;
 
@@ -35,4 +36,8 @@ public class AgentData {
 
     @Column("updated_at")
     private Instant updatedAt;
+
+    /** Bloqueo optimista; mismo mecanismo que PlanData. */
+    @Version
+    private Long version;
 }

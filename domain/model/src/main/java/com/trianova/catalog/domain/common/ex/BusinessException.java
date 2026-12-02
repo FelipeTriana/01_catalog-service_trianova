@@ -18,7 +18,8 @@ public class BusinessException extends ApplicationException {
         PLAN_HAS_NO_VALID_PRICE("A plan cannot be published without at least one valid price"),
         AGENT_HAS_NO_PUBLISHED_PLAN("A published agent requires at least one published plan"),
         INVALID_STATE_TRANSITION("The requested state transition is not allowed"),
-        CANNOT_DELETE_NON_DRAFT("Only drafts can be deleted; archive it instead");
+        CANNOT_DELETE_NON_DRAFT("Only drafts can be deleted; archive it instead"),
+        CONCURRENT_MODIFICATION("The resource was changed by someone else; reload it and try again");
 
         private final String message;
 

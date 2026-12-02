@@ -9,6 +9,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.reactive.WebFluxTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import reactor.core.publisher.Flux;
@@ -18,6 +19,8 @@ import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -157,19 +160,60 @@ class AgentControllerTest {
     }
 
     @Test
-    void updateAgentPassesPathIdAndBody() {
-        when(agentUseCase.updateAgent(eq("a1"), any())).thenReturn(Mono.just(agent("a1", PublicationStatus.DRAFT)));
+    void updateAgentPassesPathIdIfMatchVersionAndBody() {
+        when(agentUseCase.updateAgent(eq("a1"), eq(2L), any()))
+                .thenReturn(Mono.just(agent("a1", PublicationStatus.DRAFT).toBuilder().version(3L).build()));
 
         client.put().uri("/api/v1/admin/agents/a1")
                 .contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.IF_MATCH, "\"2\"")
                 .bodyValue("{\"name\":\"Nuevo nombre\",\"category\":\"SUPPORT\"}")
                 .exchange()
-                .expectStatus().isOk();
+                .expectStatus().isOk()
+                .expectHeader().valueEquals(HttpHeaders.ETAG, "\"3\"")
+                .expectBody().jsonPath("$.version").isEqualTo(3);
 
         ArgumentCaptor<Agent> captor = ArgumentCaptor.forClass(Agent.class);
-        verify(agentUseCase).updateAgent(eq("a1"), captor.capture());
+        verify(agentUseCase).updateAgent(eq("a1"), eq(2L), captor.capture());
         assertEquals("Nuevo nombre", captor.getValue().getName());
         assertEquals("SUPPORT", captor.getValue().getCategory());
+    }
+
+    @Test
+    void updateAgentWithoutIfMatchReturns428() {
+        client.put().uri("/api/v1/admin/agents/a1")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue("{\"name\":\"Nuevo nombre\"}")
+                .exchange()
+                .expectStatus().isEqualTo(428)
+                .expectBody().jsonPath("$.code").isEqualTo("PRECONDITION_REQUIRED");
+
+        verify(agentUseCase, never()).updateAgent(anyString(), anyLong(), any());
+    }
+
+    @Test
+    void updateAgentWithAStaleVersionReturns409() {
+        when(agentUseCase.updateAgent(eq("a1"), eq(2L), any()))
+                .thenReturn(Mono.error(BusinessException.Type.CONCURRENT_MODIFICATION.build()));
+
+        client.put().uri("/api/v1/admin/agents/a1")
+                .contentType(MediaType.APPLICATION_JSON)
+                .header(HttpHeaders.IF_MATCH, "\"2\"")
+                .bodyValue("{\"name\":\"Nuevo nombre\"}")
+                .exchange()
+                .expectStatus().isEqualTo(409)
+                .expectBody().jsonPath("$.code").isEqualTo("CONCURRENT_MODIFICATION");
+    }
+
+    @Test
+    void findAgentForAdminReturnsAnyStatusWithETag() {
+        when(agentUseCase.findAgent("a1"))
+                .thenReturn(Mono.just(agent("a1", PublicationStatus.DRAFT).toBuilder().version(5L).build()));
+
+        client.get().uri("/api/v1/admin/agents/a1").exchange()
+                .expectStatus().isOk()
+                .expectHeader().valueEquals(HttpHeaders.ETAG, "\"5\"")
+                .expectBody().jsonPath("$.status").isEqualTo("DRAFT");
     }
 
     @Test

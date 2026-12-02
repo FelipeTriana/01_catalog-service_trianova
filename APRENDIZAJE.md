@@ -11,7 +11,7 @@
 3. [Inmutabilidad del dominio](#3-inmutabilidad-del-dominio)
 4. [`@Singular` (Lombok)](#4-singular-lombok)
 5. [Eventos de dominio: `PriceUpdated`](#5-eventos-de-dominio-priceupdated)
-6. [Referencias a métodos (`planGateway::save`)](#6-referencias-a-métodos-plangatewaysave)
+6. [Referencias a métodos (`agentGateway::save`)](#6-referencias-a-métodos-agentgatewaysave)
 7. [Pruebas: dónde viven y cómo se ejecutan](#7-pruebas-dónde-viven-y-cómo-se-ejecutan)
 8. [Testcontainers: ciclo de vida del contenedor](#8-testcontainers-ciclo-de-vida-del-contenedor)
 9. [Flyway: migraciones de base de datos](#9-flyway-migraciones-de-base-de-datos)
@@ -20,6 +20,20 @@
 12. [`Mono.zip`: combinar flujos reactivos](#12-monozip-combinar-flujos-reactivos)
 13. [Encoding UTF-8 en el build (trampa de Windows)](#13-encoding-utf-8-en-el-build-trampa-de-windows)
 14. [`@SpringBootConfiguration` y la búsqueda por paquetes](#14-springbootconfiguration-y-la-búsqueda-por-paquetes)
+15. [Relaciones one-to-many: JPA vs. R2DBC vs. agregados](#15-relaciones-one-to-many-jpa-vs-r2dbc-vs-agregados)
+16. [La foreign key no es lo que permite consultar](#16-la-foreign-key-no-es-lo-que-permite-consultar)
+17. [Mappers: dentro del adaptador, no en un módulo `helpers` global](#17-mappers-dentro-del-adaptador-no-en-un-módulo-helpers-global)
+18. [Atomicidad: por qué `save()` del Plan necesita una transacción](#18-atomicidad-por-qué-save-del-plan-necesita-una-transacción)
+19. [Upsert "check-then-act" y condiciones de carrera](#19-upsert-check-then-act-y-condiciones-de-carrera)
+20. [La capa web: el DTO como tercera representación](#20-la-capa-web-el-dto-como-tercera-representación)
+21. [Errores RFC 7807 (`ProblemDetail`) y switch exhaustivo](#21-errores-rfc-7807-problemdetail-y-switch-exhaustivo)
+22. [Flag `-parameters` y slice test de WebFlux](#22-flag--parameters-y-slice-test-de-webflux)
+23. [Ciclo de vida como tabla de transiciones e invariante explícita](#23-ciclo-de-vida-como-tabla-de-transiciones-e-invariante-explícita)
+24. [Transactional Outbox: publicar eventos sin perderlos](#24-transactional-outbox-publicar-eventos-sin-perderlos)
+25. [Atomicidad con `TransactionalOperator`: el cambio y su evento, todo o nada](#25-atomicidad-con-transactionaloperator-el-cambio-y-su-evento-todo-o-nada)
+26. [Actualización perdida: bloqueo optimista con `@Version`, ETag e `If-Match`](#26-actualización-perdida-bloqueo-optimista-con-version-etag-e-if-match)
+27. [Invariante entre filas: *write skew* y `SELECT ... FOR UPDATE`](#27-invariante-entre-filas-write-skew-y-select--for-update)
+28. [Varias instancias y un solo relay: advisory lock de PostgreSQL](#28-varias-instancias-y-un-solo-relay-advisory-lock-de-postgresql)
 
 ---
 
@@ -59,8 +73,8 @@ En el proyecto:
 `price.setAmount(...)` por fuera; se le pide al `Plan` con `plan.changePrice(...)`,
 y el `Plan` valida (no dos precios para el mismo ciclo, estado válido, etc.).
 
-> Analogía: un `Pedido` (raíz) y sus `ItemsDelPedido` (piezas internas). No agregás
-> un ítem por abajo; se lo pedís al pedido, que valida. El pedido entra y sale completo.
+> Analogía: un `Pedido` (raíz) y sus `ItemsDelPedido` (piezas internas). No se agrega
+> un ítem por abajo; se le pide al pedido, que valida. El pedido entra y sale completo.
 
 **Impacto en persistencia:** al guardar un agregado, se guarda el todo. `Agent` fue
 el caso fácil (una sola tabla). `Plan` es el difícil: raíz + precios + features en
@@ -98,7 +112,8 @@ Plan pub   = plan.publish();  // falla si no hay precio o no está en DRAFT
   inmutable no necesita locks: nadie lo cambia por debajo.
 - **Sin efectos colaterales ocultos.** `changePrice` no ensucia el original; devuelve
   otro. Código predecible, fácil de testear y debuggear.
-- **El historial no se pisa.** Tenés el objeto viejo y el nuevo para comparar.
+- **El historial no se pisa.** Se conservan el objeto viejo y el nuevo para comparar
+  (así `PriceUpdated` obtiene el monto anterior).
 
 > Conclusión: la inmutabilidad no impide crear una versión nueva (eso es lo deseado);
 > impide modificar la existente salteándose las reglas.
@@ -149,47 +164,44 @@ Detalles importantes:
 
 - El nombre está en **pasado** (`PriceUpdated`, no `UpdatePrice`): es un hecho
   consumado, no una orden.
-- Lleva toda la info para actuar sin volver a preguntar: `planId`, `agentId`,
-  `amount`, `currency`, `billingCycle`, `occurredAt`.
+- Lleva toda la info para actuar sin volver a preguntar: `eventId`, `occurredAt`,
+  `agentId`, `planId`, `billingCycle`, `oldAmount` y `newAmount`.
 - Routing key: `catalog.price.updated`, exchange `trianova.events`.
 
 **Orden en el caso de uso (`PlanUseCase.changePrice`):** primero persistir, después
-anunciar. No se grita "el precio cambió" si todavía no se guardó.
+anunciar. No se anuncia "el precio cambió" si todavía no se guardó. El evento se arma
+con el plan **anterior** (`before`) para conocer el monto viejo.
 
 ```java
-.map(plan -> plan.changePrice(newPrice))  // el dominio cambia el precio
-.flatMap(planGateway::save)               // 1° PERSISTO
-.flatMap(saved -> eventPublisher.publish( // 2° ANUNCIO
-        new PriceUpdated(...)).thenReturn(saved));
+return transactions.inTransaction(findExisting(planId)
+        .flatMap(before -> planGateway.save(before.changePrice(newPrice))   // 1° PERSISTE
+                .flatMap(saved -> eventPublisher.publish(                    // 2° ANUNCIA
+                        PriceUpdated.of(before, newPrice)).thenReturn(saved))));
 ```
 
 **Premio:** mañana nace un servicio nuevo interesado en precios; se suscribe a
 `catalog.price.updated` y listo. Líneas tocadas en Catalog: **cero**.
 
-**Pendientes anotados:**
-
-- Hoy `EventPublisher` es solo un puerto (interfaz). El adaptador real a RabbitMQ
-  (`driven-adapters/rabbitmq`) todavía no existe; en los tests se mockea.
-- Publicar justo después de guardar tiene una trampa (¿y si RabbitMQ se cae ahí?).
-  Se resuelve con el patrón **Transactional Outbox** (pendiente, con el adaptador de
-  RabbitMQ).
+Cómo se entrega el evento sin perderlo: entradas 24 (Transactional Outbox) y 25
+(atomicidad entre el cambio y su evento).
 
 ---
 
-## 6. Referencias a métodos (`planGateway::save`)
+## 6. Referencias a métodos (`agentGateway::save`)
 
 **Pregunta que lo originó:** *"¿Ahí no deberías referirte al plan?"*
 
-`planGateway::save` es una **referencia a método**: azúcar sintáctico para una lambda.
-Son equivalentes:
+`agentGateway::save` es una **referencia a método**: azúcar sintáctico para una lambda.
+Son equivalentes (`AgentUseCase.archiveAgent`):
 
 ```java
-.flatMap(planGateway::save)               // referencia a método
-.flatMap(plan -> planGateway.save(plan))  // lambda — exactamente lo mismo
+.map(Agent::archive)
+.flatMap(agentGateway::save)                 // referencia a método
+.flatMap(agent -> agentGateway.save(agent))  // lambda: exactamente lo mismo
 ```
 
-El `plan` llega del operador anterior de la cadena reactiva (el `map` que emitió el
-`Plan` modificado). `objeto::metodo` significa *"tomá el valor que llega y llamá a
+El `agent` llega del operador anterior de la cadena reactiva (el `map` que emitió el
+`Agent` archivado). `objeto::metodo` significa *"tomar el valor que llega y llamar a
 `objeto.metodo(valor)`"*. El argumento es implícito pero está.
 
 Se prefiere la referencia cuando solo se pasa el valor tal cual. Si hay que
@@ -224,6 +236,14 @@ Convención de nombres:
 
 Muestra % de éxito, duración, cada test y, si falla, el stack trace completo.
 
+**Reportes de todo el proyecto:** `./gradlew check` corre todas las pruebas y, desde
+`app-service` (el módulo que depende de todos), genera dos reportes agregados:
+
+```
+applications/app-service/build/reports/tests/unit-test/aggregated-results/index.html   # pruebas
+applications/app-service/build/reports/jacoco/testCodeCoverageReport/html/index.html  # cobertura
+```
+
 ---
 
 ## 8. Testcontainers: ciclo de vida del contenedor
@@ -236,8 +256,8 @@ contenedor tuyo.
 
 La librería **Testcontainers** levanta su **propio** PostgreSQL efímero para el test
 y lo destruye al terminar. No usa `postgres_db_container` ni ningún contenedor
-preexistente. Por eso el test es reproducible en cualquier máquina (tu PC, otra, un
-pipeline): siempre se trae una base limpia desde cero.
+preexistente. Por eso el test es reproducible en cualquier máquina o pipeline:
+siempre se trae una base limpia desde cero.
 
 Ciclo de vida (declarativo, en `AgentRepositoryAdapterIT.java`):
 
@@ -276,8 +296,17 @@ static void r2dbcProps(DynamicPropertyRegistry registry) {
 5. (fin de la clase)      → Testcontainers destruye el contenedor
 ```
 
-Hoy, esto se usa **solo** en `AgentRepositoryAdapterIT.java`. Cada adaptador futuro
-tendrá su propio `IT` con el contenedor que necesite.
+**Dos formas de manejar el ciclo de vida en el proyecto:**
+
+- **`@Container static` (un contenedor por clase):** los IT de los adaptadores
+  (`AgentRepositoryAdapterIT`, `PlanRepositoryAdapterIT`, `OutboxIT`).
+- **Patrón singleton (un contenedor por ejecución):** las pruebas del servicio
+  completo heredan de `AbstractServiceIT`, que inicia los contenedores una sola vez
+  con `Startables.deepStart(...)` y sin `@Container`. Así todas las clases comparten
+  contenedores y el mismo contexto de Spring (que Spring cachea entre clases). Con
+  `@Container`, cada clase detendría el contenedor al terminar y el contexto cacheado
+  quedaría apuntando a un puerto muerto. Testcontainers (Ryuk) elimina los
+  contenedores al terminar la JVM.
 
 ---
 
@@ -310,6 +339,13 @@ static void migrate() {
   `src/main/resources/db/migration/`, donde vive `V1__create_agents.sql`.
 - Corre **después** de levantar el contenedor y **antes** de los `@Test`, para que
   las tablas existan cuando se prueba el adaptador.
+
+**En la aplicación** nadie llama a Flyway a mano: Spring Boot lo ejecuta al arrancar el
+`app-service`, sobre JDBC (`spring.flyway.url`), porque Flyway no funciona con R2DBC.
+Aplica V1 y V2 (módulo r2dbc-repository) y V3 (módulo rabbitmq), que comparten la
+carpeta `classpath:db/migration`. El tráfico normal sigue por R2DBC.
+
+---
 
 ## 10. Persistir un agregado en varias tablas (desarmar/re-ensamblar)
 
@@ -356,11 +392,9 @@ private Mono<Plan> reassemble(PlanData data) {
 `Plan` del dominio no sabe que son tres tablas; recibe y entrega un agregado
 completo. Toda la fealdad del SQL multi-tabla queda encerrada acá.
 
-**Pendiente anotado (consistencia):** el `save` toca varias tablas y hoy NO está
-dentro de una transacción. Si falla a mitad de camino, puede quedar inconsistente.
-Cuando el `app-service` aporte un `ReactiveTransactionManager`, `save` debe correr
-en una transacción (`TransactionalOperator` / `@Transactional`) para que el
-borrar-e-insertar sea atómico. (Verificado en `PlanRepositoryAdapterIT`.)
+**Consistencia:** el `save` toca varias tablas, así que no puede quedar a mitad de
+camino. No abre su propia transacción: se une a la del caso de uso que lo invoca
+(entradas 18 y 25).
 
 ---
 
@@ -421,9 +455,8 @@ test {
 }
 ```
 
-**Lección:** nunca dependas del encoding por defecto del SO. Fijá UTF-8 explícito en
-el build; así compila igual en tu Windows, en el Linux de un compañero y en el
-pipeline.
+**Lección:** nunca depender del encoding por defecto del sistema operativo. Con UTF-8
+fijado en el build, el proyecto compila igual en Windows, en Linux y en el pipeline.
 
 ---
 
@@ -514,7 +547,8 @@ Con una transacción, todo es una unidad: o se aplica completo o se revierte
 .as(transactionalOperator::transactional)
 ```
 
-**Pendiente:** requiere el `ReactiveTransactionManager` que aporta el `app-service`.
+**Resuelto en la entrada 25:** la transacción la abre el caso de uso y el `save` se
+une a ella, junto con el insert del evento en el outbox.
 
 ---
 
@@ -629,9 +663,10 @@ plan PUBLISHED.* Cada operación se diseña preguntando si puede romperla:
 error de estado (INVALID_STATE_TRANSITION) no se disfraza de otro error ni gasta
 una consulta innecesaria.
 
-**Orden de los borrados sin transacción:** primero los hijos (planes) y después el
-padre (agente). Si falla a mitad de camino, queda un DRAFT con menos planes, que
-es un estado válido; al revés quedarían planes huérfanos.
+**Borrado de un agente:** primero sus planes y después el agente, todo dentro de una
+transacción (entrada 25). Si algo falla, no se borra nada.
+
+---
 
 ## 24. Transactional Outbox: publicar eventos sin perderlos
 
@@ -640,11 +675,11 @@ avisar a RabbitMQ. Son dos sistemas distintos, y no existe una transacción que
 abarque a los dos. Cualquier orden falla:
 
 - Guardar y después enviar: si RabbitMQ está caído, el precio cambió y nadie se entera.
-- Enviar y después guardar: si el guardado falla, avisaste de un cambio que no existe.
+- Enviar y después guardar: si el guardado falla, se avisó de un cambio que no existe.
 
 **Solución:** no hablar con RabbitMQ desde el caso de uso. El evento se guarda en
 una tabla `outbox` **de la misma base**, junto con el cambio. Con una transacción
-(llega con el app-service), los dos se confirman o se descartan juntos. Después,
+(entrada 25), los dos se confirman o se descartan juntos. Después,
 un proceso aparte (`OutboxRelay`) lee las filas pendientes, las envía y las marca.
 
 ```
@@ -675,3 +710,521 @@ reenvía. Por eso cada evento lleva `eventId`: el consumidor descarta el repetid
 - Spring AMQP en lugar de Reactor RabbitMQ (sin mantenimiento desde 2023). El envío
   bloqueante corre en `boundedElastic`, fuera del camino de las peticiones HTTP.
 - `published_at` en lugar de un booleano: además de "si", dice "cuándo".
+
+---
+
+## 25. Atomicidad con `TransactionalOperator`: el cambio y su evento, todo o nada
+
+**Bug reproducido:** `changePrice` hacía dos escrituras independientes: guardar el
+precio y después insertar el evento en `outbox`. Sin transacción, cada sentencia se
+confirma sola (*autocommit*). Si el insert del outbox fallaba, el precio ya estaba
+guardado: la API respondía 500, el precio había cambiado y ningún servicio se
+enteraba.
+
+**Cómo se reproduce** (a mano con psql y, automático, en `TransactionalConsistencyIT`):
+
+```sql
+ALTER TABLE outbox ADD CONSTRAINT test_block CHECK (false) NOT VALID;  -- el outbox rechaza filas nuevas
+-- PUT /api/v1/admin/plans/{id}/price con 69900  ->  500
+--   antes de la corrección: prices.amount = 69900 (cambió) y ningún evento nuevo
+--   después:                prices.amount = 59900 (rollback)
+ALTER TABLE outbox DROP CONSTRAINT test_block;
+```
+
+`NOT VALID` aplica la restricción solo a las filas nuevas; las existentes no se revisan.
+
+**Solución:** cada caso de uso que escribe más de una vez corre completo dentro de
+una transacción, respetando la arquitectura hexagonal:
+
+```
+PlanUseCase ──usa──> TransactionalGateway          (puerto, en el dominio, sin Spring)
+                            ▲ implementa
+                     R2dbcTransactionalAdapter ──> TransactionalOperator   (infraestructura)
+```
+
+```java
+// Caso de uso: la unidad atómica es "cambio de negocio + su evento".
+public Mono<Plan> changePrice(String planId, Price newPrice) {
+    return transactions.inTransaction(findExisting(planId)
+            .flatMap(before -> planGateway.save(before.changePrice(newPrice))
+                    .flatMap(saved -> eventPublisher.publish(PriceUpdated.of(before, newPrice))
+                            .thenReturn(saved))));
+}
+
+// Adaptador R2DBC
+public <T> Mono<T> inTransaction(Mono<T> work) {
+    return work.as(operator::transactional);
+}
+```
+
+**Cómo funciona por dentro:**
+
+1. Al suscribirse al `Mono`, `TransactionalOperator` toma una conexión y ejecuta `BEGIN`.
+2. Guarda la transacción en el **contexto de Reactor**, no en un `ThreadLocal`. En
+   WebFlux una misma petición puede pasar por varios hilos: el contexto viaja con el
+   flujo; un `ThreadLocal` se quedaría en el hilo anterior.
+3. Los repositorios R2DBC y el `DatabaseClient` del outbox buscan la transacción en
+   ese contexto y usan la misma conexión.
+4. Si el `Mono` completa, `COMMIT`. Si emite un error, `ROLLBACK`, y el error sigue
+   su camino hasta el controller (500).
+
+**Decisiones:**
+
+- **Un puerto en lugar de `@Transactional`.** Los casos de uso no dependen de Spring
+  (entrada 1). El puerto declara *qué* se necesita (atomicidad); el adaptador decide
+  *cómo* (transacción R2DBC).
+- **La transacción envuelve el caso de uso completo**, no solo el `save`. Quien sabe
+  que "cambio + evento" es una unidad es el caso de uso. `PlanRepositoryAdapter.save`
+  no abre su propia transacción: se une a la del caso de uso.
+- **Solo donde hay más de una escritura:** todas las operaciones de `PlanUseCase`
+  (guardan y emiten) y `deleteAgent`. Un `save` único sin evento ya es atómico.
+- **RabbitMQ queda fuera.** Un rollback de PostgreSQL no puede "desenviar" un
+  mensaje. Por eso el caso de uso solo escribe en el outbox, que está en la misma
+  base, y el relay envía después (entrada 24).
+- **Pruebas:** en las unitarias el puerto se reemplaza por `PassThroughTransactions`,
+  que deja pasar el flujo. La atomicidad real solo se puede probar contra una base
+  real (`TransactionalConsistencyIT`).
+
+**Lo que la transacción NO resuelve:** atomicidad no es aislamiento. Con el nivel por
+defecto de PostgreSQL (`READ COMMITTED`), dos transacciones concurrentes pueden leer
+el mismo estado y decidir las dos con datos que ya no son ciertos. Ese es el origen de
+la carrera de `archivePlan` y de la actualización perdida (*lost update*, entrada 26),
+que se resuelven con bloqueos o versiones, no con más transacciones.
+
+**Preguntas de entrevista:**
+
+- *¿Qué garantiza la A de ACID?* Que un conjunto de operaciones se aplica completo o
+  no se aplica nada.
+- *¿Por qué a veces `@Transactional` no tiene efecto?* Spring la aplica con un proxy.
+  Si un método llama a otro método anotado del mismo bean (`this.metodo()`), la
+  llamada no pasa por el proxy y no hay transacción. Tampoco aplica sobre métodos
+  privados. En código reactivo, además, se pierde si el trabajo sale del flujo
+  (por ejemplo, un `subscribe()` suelto dentro del método).
+- *¿Cómo se propaga una transacción en WebFlux si no hay `ThreadLocal`?* Por el
+  `Context` de Reactor, que viaja con la suscripción.
+- *¿Se puede incluir el envío a RabbitMQ en la transacción de la base?* Solo con una
+  transacción distribuida (2PC/XA), lenta y frágil. El Transactional Outbox evita
+  necesitarla.
+- *¿Por qué las transacciones deben ser cortas?* Mientras está abierta, retiene una
+  conexión del pool y los bloqueos de las filas que escribió. Nunca se hacen llamadas
+  de red lentas dentro de una transacción.
+
+---
+
+## 26. Actualización perdida: bloqueo optimista con `@Version`, ETag e `If-Match`
+
+**Bug reproducido:** dos administradores abren el plan "Pro". A le cambia el nombre a
+"Pro Plus" y guarda. B, que todavía ve la versión anterior, le cambia la descripción y
+guarda. El `PUT` reemplaza el plan completo, así que el cambio de B lleva el nombre
+viejo y **borra en silencio el de A**. Los dos reciben 200. Esto es una actualización
+perdida (*lost update*): el último que guarda gana sin enterarse de que pisó algo.
+
+Una transacción no lo evita (entrada 25): cada `PUT` es atómico por separado; el
+problema es que B decidió con datos que ya no eran ciertos.
+
+**Cómo se reproduce** (a mano con dos pestañas de Postman y, automático, en
+`OptimisticLockingIT`):
+
+```
+A y B leen el plan          -> ETag: "0"
+A: PUT If-Match: "0"        -> 200, ETag: "1"
+B: PUT If-Match: "0"        -> antes: 200 y pisa a A   después: 409 CONCURRENT_MODIFICATION
+B: GET /admin/plans/{id}    -> ETag: "1", ve "Pro Plus", vuelve a editar con If-Match: "1"
+```
+
+**Solución: bloqueo optimista.** Cada fila lleva un número de versión que sube en cada
+cambio. Guardar exige decir sobre qué versión se trabajó; si ya no es la vigente, se
+rechaza. "Optimista" porque no bloquea nada al leer: asume que los choques son raros y
+los detecta al escribir.
+
+Son dos capas que se complementan:
+
+1. **Cliente ↔ servidor (HTTP).** La versión viaja en el header `ETag` de cada
+   respuesta con un único recurso y vuelve en `If-Match` en el `PUT`. El caso de uso
+   compara: `plan.requireVersion(expected)`. Esto cubre el caso de la reproducción, en
+   el que entre la lectura de B y su guardado pasan minutos.
+2. **Servidor ↔ base de datos (`@Version`).** Entre que el servidor lee la fila y la
+   guarda pasan milisegundos, y otra petición puede guardar en ese hueco. Spring Data
+   lo cierra con un `UPDATE` condicional:
+
+```sql
+UPDATE plans SET name = ?, ..., version = 2 WHERE id = ? AND version = 1
+-- 0 filas actualizadas  =>  OptimisticLockingFailureException
+```
+
+La comparación y la escritura son **una sola sentencia**, así que no hay hueco
+posible: si dos peticiones parten de la versión 1, PostgreSQL aplica la primera y la
+segunda no encuentra ninguna fila con `version = 1`.
+
+```java
+// Dato (adaptador R2DBC): Spring Data maneja la columna sola
+@Version
+private Long version;   // INSERT -> 0; cada UPDATE -> +1 con "WHERE version = ?"
+
+// Adaptador: el error de Spring se traduce al error de dominio
+.onErrorMap(OptimisticLockingFailureException.class,
+        e -> BusinessException.Type.CONCURRENT_MODIFICATION.build());
+
+// Caso de uso
+public Mono<Plan> updatePlan(String id, long expectedVersion, Plan data) {
+    return transactions.inTransaction(findExisting(id)
+            .map(existing -> existing.requireVersion(expectedVersion))
+            .flatMap(existing -> saveAndEmit(...)));
+}
+```
+
+**Contrato HTTP:**
+
+| Situación | Respuesta |
+|---|---|
+| Respuesta con un único plan o agente | header `ETag: "3"` y `"version": 3` en el cuerpo |
+| `PUT` sin `If-Match` | **428** `PRECONDITION_REQUIRED` |
+| `If-Match` que no es una versión (incluido `*`) | **400** `INVALID_INPUT` |
+| `If-Match` con una versión vieja | **409** `CONCURRENT_MODIFICATION` |
+| `If-Match` con la versión vigente | 200 y `ETag` con la versión nueva |
+
+Aplica a `PUT /admin/plans/{id}` y `PUT /admin/agents/{id}`, los dos que reemplazan el
+recurso completo. Para recargar después de un 409 están `GET /admin/plans/{id}` y
+`GET /admin/agents/{id}`, que devuelven cualquier estado con su `ETag`.
+
+**Decisiones:**
+
+- **`If-Match` obligatorio (428).** Si fuera opcional, un cliente que se olvida del
+  header vuelve a tener el bug. El servicio todavía no tiene clientes externos, así que
+  exigirlo ahora es barato.
+- **409 en lugar de 412.** RFC 9110 define 412 *Precondition Failed* para un
+  `If-Match` que no coincide. Elegimos 409 porque el mismo choque también puede
+  detectarlo `@Version` en operaciones sin `If-Match` (publicar, archivar,
+  cambiar el precio), y así el cliente maneja un único código con un único `code`.
+- **La versión vive en el dominio** (`Plan.version`, `Agent.version`) como un dato
+  opaco. El caso de uso necesita compararla; el dominio no sabe que en la base es una
+  columna ni que en HTTP es un `ETag`.
+- **La raíz del plan se guarda primero.** Su `UPDATE` es el que compara la versión: si
+  choca, los precios y features no se tocan, y la transacción del caso de uso revierte
+  todo.
+- **Las demás operaciones no piden `If-Match`** (publicar, archivar, cambiar el
+  precio). No reemplazan el recurso con lo que el cliente vio, pero `@Version` igual
+  las protege de pisarse entre sí en el servidor.
+
+**Optimista vs. pesimista:**
+
+| | Optimista (`@Version`) | Pesimista (`SELECT ... FOR UPDATE`) |
+|---|---|---|
+| Al leer | No bloquea nada | Bloquea la fila hasta el fin de la transacción |
+| Choque | Se detecta al guardar; uno falla y reintenta | El segundo espera a que el primero termine |
+| Sirve para | Ediciones humanas largas, pocos choques | Decisiones cortas dentro de una transacción |
+
+Un bloqueo pesimista no sirve para el caso del `PUT`: no se puede mantener una fila
+bloqueada los minutos que un administrador pasa editando un formulario.
+
+**Preguntas de entrevista:**
+
+- *¿Qué es una actualización perdida?* Dos procesos leen el mismo dato, los dos lo
+  modifican y el segundo en guardar sobrescribe al primero sin saberlo.
+- *¿Por qué `READ COMMITTED` no la evita?* Cada sentencia ve lo confirmado hasta ese
+  momento, pero nada impide que dos transacciones lean lo mismo y escriban después. La
+  decisión se toma con un dato que caducó entre la lectura y la escritura.
+- *¿Cómo detecta Spring Data el choque?* Agrega `AND version = ?` al `UPDATE`. Si
+  actualizó 0 filas, otra transacción cambió la versión y lanza
+  `OptimisticLockingFailureException`.
+- *¿Qué es un ETag y para qué sirve `If-Match`?* El ETag identifica una versión de un
+  recurso. `If-Match` hace la petición condicional: "aplícala solo si el recurso sigue
+  en esta versión". Con `If-None-Match` se hace lo inverso para caché (304).
+- *¿Qué hace el cliente con un 409?* Recarga el recurso, muestra los cambios del otro y
+  decide si vuelve a aplicar los suyos con la versión nueva. Reintentar a ciegas con la
+  versión nueva sería volver a pisar el cambio.
+- *¿Cuándo conviene el bloqueo pesimista?* Cuando los choques son frecuentes y la
+  operación es corta, y reintentar sale más caro que esperar.
+
+---
+
+## 27. Invariante entre filas: *write skew* y `SELECT ... FOR UPDATE`
+
+**Bug reproducido:** un agente publicado tiene dos planes publicados. La regla (entrada
+23) dice que un agente publicado debe conservar al menos uno, así que archivar el
+último devuelve 409 `AGENT_HAS_NO_PUBLISHED_PLAN`. De a uno funciona. Pero si dos
+administradores archivan **cada uno un plan distinto al mismo tiempo**:
+
+```
+A: ¿le queda otro plan publicado al agente?  -> sí, el plan 2   -> archiva el plan 1
+B: ¿le queda otro plan publicado al agente?  -> sí, el plan 1   -> archiva el plan 2
+   (B pregunta antes de que A confirme, así que todavía ve el plan 1 publicado)
+Resultado: los dos reciben 200 y el agente queda publicado con 0 planes.
+```
+
+Cada uno validó bien, pero con un dato que dejó de ser cierto un instante después.
+Esto se llama **write skew**: dos transacciones leen el mismo conjunto, cada una
+escribe una fila **distinta**, y la combinación de las dos rompe una regla que cada
+una por separado respetaba.
+
+**Por qué no alcanzaba con lo que ya teníamos:**
+
+- **La transacción (entrada 25)** hace que cada archivado sea atómico, pero no aísla
+  uno del otro. Con `READ COMMITTED`, el nivel por defecto de PostgreSQL, cada
+  sentencia ve solo lo confirmado, y el archivado de A todavía no lo está.
+- **`@Version` (entrada 26)** detecta choques sobre **la misma fila**. Acá A modifica
+  el plan 1 y B el plan 2: no hay nada que comparar.
+
+El mismo hueco existía desde el otro lado: publicar el agente (que cuenta sus planes
+publicados) mientras otro administrador archiva su único plan publicado (que ve al
+agente todavía en borrador). Además, `publishAgent` y `restoreAgent` ni siquiera
+corrían en una transacción.
+
+**Cómo se reproduce:** a mano, con un trigger de PostgreSQL que demora 5 segundos cada
+archivado y dos pestañas de Postman. En automático, en `PublishedPlanInvariantRaceIT`,
+con la misma técnica: un trigger con `pg_sleep(1.5)` limitado al agente del test, la
+primera request sale, 300 ms después la segunda, y se verifica que una responda 200 y
+la otra 409.
+
+```sql
+CREATE FUNCTION slow_archive() RETURNS trigger AS $$
+BEGIN
+  IF NEW.status = 'ARCHIVED' THEN PERFORM pg_sleep(5); END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+CREATE TRIGGER slow_archive BEFORE UPDATE ON plans FOR EACH ROW EXECUTE FUNCTION slow_archive();
+```
+
+Sin la demora, la ventana dura milisegundos y el bug aparece "a veces" en producción,
+nunca cuando uno lo busca. Ensanchar la ventana a propósito es la forma de convertir
+una carrera en un test que falla siempre.
+
+**Solución: bloqueo pesimista sobre la fila del agente.** Toda operación que valida la
+regla bloquea primero la fila del agente con `SELECT ... FOR UPDATE`. El bloqueo dura
+hasta el fin de la transacción, así que la segunda operación **espera** en ese punto y,
+cuando sigue, cuenta los planes viendo ya lo que confirmó la primera:
+
+```
+A: SELECT * FROM agents WHERE id = ? FOR UPDATE   -> obtiene el bloqueo
+B: SELECT * FROM agents WHERE id = ? FOR UPDATE   -> espera...
+A: cuenta planes (2), archiva el plan 1, COMMIT   -> libera el bloqueo
+B: ...sigue; cuenta planes (1, solo el suyo)      -> 409 AGENT_HAS_NO_PUBLISHED_PLAN
+```
+
+```java
+// Puerto (dominio): la intención, no el SQL
+Mono<Agent> findByIdForUpdate(String id);
+
+// Repositorio Spring Data (adaptador R2DBC)
+@Query("SELECT * FROM agents WHERE id = :id FOR UPDATE")
+Mono<AgentData> findByIdForUpdate(String id);
+
+// PlanUseCase.archivePlan, dentro de inTransaction
+agentGateway.findByIdForUpdate(plan.getAgentId())
+        .filter(Agent::isPublished)
+        .flatMap(agent -> planGateway.findPublishedByAgentId(agent.getId())
+                .any(other -> !other.getId().equals(plan.getId())))
+        .defaultIfEmpty(true);
+
+// AgentUseCase.publishAgent y restoreAgent: ahora en transacción y con el mismo bloqueo
+transactions.inTransaction(agentGateway.findByIdForUpdate(id)
+        .map(transition)
+        .flatMap(next -> /* cuenta planes publicados y guarda o rechaza */));
+```
+
+**Decisiones:**
+
+- **Bloquear el agente y no los planes.** La regla es *del agente*: su fila es el
+  único punto por el que pasan todas las operaciones que la afectan. Bloquear los
+  planes publicados no serviría para `publishAgent`: si alguien está archivando el
+  último, no hay una fila "que falta" para bloquear.
+- **Solo dentro de una transacción.** Fuera de una, el bloqueo se libera al terminar
+  la sentencia y no protege nada. Por eso `publishAgent` y `restoreAgent` pasaron a
+  `inTransaction`.
+- **Un método aparte en el puerto.** `findById` sigue sin bloquear: las lecturas del
+  catálogo no deben hacer esperar a nadie. Solo los caminos que validan la regla usan
+  `findByIdForUpdate`.
+- **Las operaciones que solo suman planes publicados** (`publishPlan`, `restorePlan`)
+  no bloquean: no pueden romper la regla.
+- **Deadlocks: siempre el mismo orden.** Un deadlock aparece cuando A tiene la fila 1
+  y espera la 2 mientras B tiene la 2 y espera la 1. Al agregar el bloqueo apareció
+  uno: `archivePlan` bloquea el agente y después modifica el plan, pero `deleteAgent`
+  borraba los planes primero y el agente después. Con los dos a la vez, cada uno
+  esperaría al otro; PostgreSQL lo detecta y aborta uno con error. Por eso
+  `deleteAgent` también bloquea el agente antes de tocar los planes: todos los caminos
+  van en el orden **agente, después planes**.
+- **Volver a leer después del bloqueo.** La primera versión del fix leía el plan, esperaba
+  el bloqueo y guardaba **la copia leída antes de esperar**. Si mientras tanto
+  `deleteAgent` había borrado el agente y sus planes, el `save` no encontraba la fila y
+  la insertaba de nuevo: un plan archivado resucitado, sin agente. El bloqueo hacía que
+  ese hueco, antes de milisegundos, se diera **siempre** que las dos operaciones se
+  cruzaban. Ahora `archivePlan` vuelve a leer el plan después del bloqueo; si ya no
+  existe, responde 404 `PLAN_NOT_FOUND`. Regla general: **todo lo que se decide con el
+  bloqueo tomado se lee con el bloqueo tomado**.
+
+**Alternativas que descartamos:**
+
+| Alternativa | Por qué no |
+|---|---|
+| Aislamiento `SERIALIZABLE` | Detecta el *write skew*, pero aborta transacciones con error de serialización y obliga a reintentar todas las operaciones. Es más caro y más difícil de razonar. |
+| Constraint o trigger en la base | La regla cruza dos tablas: no se expresa con un `CHECK`. Un trigger la movería fuera del dominio. |
+| Columna contador en `agents` (`published_plans`) | Convierte el *write skew* en un choque sobre la misma fila (`@Version` lo detectaría), pero obliga a mantener un dato duplicado sincronizado. |
+| `pg_advisory_xact_lock` | Funciona, pero es un bloqueo "invisible" que no está atado a ninguna fila. `FOR UPDATE` se entiende leyendo la consulta. |
+| `FOR NO KEY UPDATE` | Es más fino: no bloquea a quien solo necesita la clave de la fila (por ejemplo, una FK que la referencia). `plans` no tiene FK hacia `agents` (entrada 11), así que acá no hay diferencia práctica y `FOR UPDATE` es el que todos reconocen. |
+
+**Preguntas de entrevista:**
+
+- *¿Qué es write skew?* Dos transacciones leen datos que se solapan, cada una escribe
+  una fila distinta, y juntas violan una regla que ninguna violó por separado. No es
+  una actualización perdida: nadie pisa a nadie.
+- *¿Por qué no lo detecta el bloqueo optimista?* `@Version` compara la versión de la
+  fila que se escribe. Si cada transacción escribe una fila distinta, ninguna versión
+  cambió por debajo.
+- *¿Qué hace `SELECT ... FOR UPDATE`?* Bloquea las filas leídas hasta el fin de la
+  transacción. Otra transacción que intente bloquear o modificar esas filas espera. Las
+  lecturas comunes (`SELECT` sin `FOR UPDATE`) no esperan.
+- *¿Qué nivel de aislamiento usa PostgreSQL por defecto y qué permite?* `READ
+  COMMITTED`: cada sentencia ve lo confirmado antes de empezar. Permite lecturas no
+  repetibles, fantasmas y *write skew*. `REPEATABLE READ` en PostgreSQL evita los dos
+  primeros pero no el *write skew*; `SERIALIZABLE` sí.
+- *¿Cómo testeás una condición de carrera sin que el test sea frágil?* Ensanchando la
+  ventana a propósito (un trigger con `pg_sleep`, un latch en el código) para que la
+  intercalación peligrosa ocurra siempre, en vez de lanzar mil hilos y esperar suerte.
+- *¿Cómo evitás deadlocks con bloqueos pesimistas?* Bloqueando siempre en el mismo
+  orden y lo antes posible dentro de la transacción, y manteniendo las transacciones
+  cortas.
+- *¿Un `SELECT ... FOR UPDATE` bloquea el hilo en una app reactiva?* No. La espera ocurre
+  en PostgreSQL; el driver R2DBC no bloquea y el event loop sigue atendiendo otras
+  requests. Lo que sí queda tomado mientras se espera es una **conexión del pool**, y con
+  muchas esperas simultáneas el pool se puede agotar (`lock_timeout` pone un tope).
+- *¿Qué pasa con lo que leíste antes de tomar el bloqueo?* Puede estar viejo: otra
+  transacción pudo cambiarlo mientras esperabas. Lo que se usa para decidir o guardar se
+  vuelve a leer con el bloqueo tomado.
+
+---
+
+## 28. Varias instancias y un solo relay: advisory lock de PostgreSQL
+
+**Bug reproducido:** con dos instancias del servicio, cada una tiene su propio relay
+(entrada 24) leyendo la **misma** tabla `outbox`. Las dos preguntan "¿qué hay
+pendiente?" y, si la segunda pregunta antes de que la primera marque la fila, las dos
+mandan el mismo evento:
+
+```
+Relay A: lee e1 pendiente -> lo envía -> (todavía no lo marcó)
+Relay B: lee e1 pendiente -> lo envía otra vez
+RabbitMQ: dos mensajes con el mismo messageId; en outbox, una sola fila
+```
+
+**Cómo se reproduce:** a mano, con dos instancias (puertos 8080 y 8081), un trigger que
+demora 5 s el `UPDATE` de `outbox` y una cola de prueba enlazada a `trianova.events` con
+`#`. En automático, en `OutboxIT.twoRelaysRunningAtOnceSendEachEventOnlyOnce`: dos
+`OutboxRelay` sobre la misma base, el segundo 300 ms después, y se verifica que llegue
+un solo mensaje.
+
+**Dos soluciones posibles y por qué elegimos una:**
+
+| | `SELECT ... FOR UPDATE SKIP LOCKED` | Un solo relay (`pg_try_advisory_xact_lock`) |
+|---|---|---|
+| Cómo funciona | Cada relay bloquea las filas que toma; los demás las saltean y toman otras | En cada vuelta un solo relay obtiene el lock y envía; los demás se saltean la vuelta |
+| Duplicados por concurrencia | No | No |
+| Orden de los eventos | **Se puede romper**: B envía un evento nuevo mientras A todavía envía uno anterior | Se mantiene |
+| Envío en paralelo | Sí | No |
+
+Elegimos el relay único porque el servicio promete orden
+(`eventsArriveInTheOrderTheyOccurred`) y el volumen de un catálogo es bajo. Con
+`SKIP LOCKED`, un consumidor que aplica los eventos en el orden de llegada podría quedarse
+con un precio viejo o un estado equivocado. Las fechas (`occurredAt`) no cambian; cambia
+el orden de llegada. Si un día el volumen lo pide, se puede pasar a `SKIP LOCKED`
+agregando al contrato un número de versión por plan para que los consumidores ordenen.
+
+**Cómo se coordinan instancias que no se conocen.** Las instancias no se comunican entre
+sí: comparten la base. `pg_try_advisory_xact_lock(clave)` es un lock **con nombre**, no
+atado a ninguna fila, que PostgreSQL le da a una sola transacción a la vez:
+
+```
+Vuelta de A                                Vuelta de B
+BEGIN                                      BEGIN
+pg_try_advisory_xact_lock -> true          pg_try_advisory_xact_lock -> false
+lee pendientes, envía, marca               COMMIT, envió 0 (reintenta en 2 s)
+COMMIT -> libera el lock
+```
+
+- `try`: no espera. Si otro lo tiene, responde `false` al instante y no se queda esperando.
+- `xact`: se libera solo al terminar la transacción (COMMIT, ROLLBACK o conexión caída).
+  Si A muere a mitad del lote, B toma el lock en la vuelta siguiente.
+- La clave sale de `hashtext('catalog-service.outbox-relay')`: un nombre legible en lugar
+  de un número mágico. Otro servicio en la misma base debe usar otro nombre.
+
+```java
+public Mono<Long> publishPending() {
+    return Mono.defer(() -> {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        return outbox.tryAcquireRelayLock()
+                .flatMap(acquired -> acquired ? sendBatch(failure) : Mono.just(0L))
+                .as(transactions::transactional)
+                .flatMap(sent -> failure.get() == null ? Mono.just(sent) : Mono.error(failure.get()));
+    });
+}
+```
+
+**El detalle de `onErrorResume`: PostgreSQL y RabbitMQ no comparten transacción.** El lock
+vive lo que dura la transacción, así que el lote entero (lock, lectura, envíos y marcas)
+corre en una. `TransactionalOperator` decide solo por cómo termina el flujo: normal ->
+COMMIT, con error -> ROLLBACK. Si el lote es e1, e2, e3 y falla el envío de e2:
+
+| | Sin `onErrorResume` | Con `onErrorResume` |
+|---|---|---|
+| Fin del flujo | con error -> ROLLBACK | normal -> COMMIT |
+| e1 | se **desmarca** (`published_at` vuelve a `NULL`) aunque RabbitMQ ya lo tiene | queda marcado |
+| Vuelta siguiente | envía e1 **otra vez**, e2, e3 | envía e2, e3 |
+
+Un ROLLBACK deshace el `UPDATE` en la base, pero no puede "desenviar" lo que RabbitMQ ya
+confirmó. Por eso `onErrorResume` guarda el error aparte, deja terminar el flujo normal
+para que se confirme lo ya enviado, y relanza el error después del COMMIT para que el
+scheduler lo registre. e3 nunca se intenta: el orden se mantiene.
+
+**Lo que ninguna versión puede evitar.** Si el proceso muere después de que RabbitMQ
+confirmó e1 y antes del COMMIT, al reiniciar e1 sigue pendiente y se reenvía. No existe un
+paso indivisible que abarque "enviar a RabbitMQ" y "marcar en PostgreSQL". Invertir el
+orden (marcar y después enviar) sería peor: un crash en el medio **perdería** el evento.
+El outbox elige duplicar antes que perder; por eso la garantía es **al menos una vez** y
+los consumidores deben ser idempotentes (descartar por `eventId`).
+
+**La trampa que encontró la verificación: leer todo el lote antes de escribir.** La
+primera versión enviaba directo desde el `SELECT` (`findPending(...).concatMap(...)`). Con
+32 o más pendientes, el relay se colgaba para siempre, con el lock tomado, y ninguna
+instancia volvía a enviar nada, sin un solo error en el log:
+
+```
+Dentro de la transacción hay UNA conexión:
+  SELECT (devuelve 40 filas)  -> concatMap pide 32 por adelantado y procesa la primera
+  UPDATE de la fila 1         -> espera a que la conexión termine el SELECT
+  el SELECT espera a que concatMap pida más filas
+  concatMap pide más solo cuando termina el UPDATE      => espera circular
+```
+
+Antes no pasaba porque cada sentencia tomaba su propia conexión del pool. La solución es
+`collectList()`: se lee el lote completo (hasta `batch-size`, 100), el `SELECT` termina y
+recién ahí se envía y se marca. Lo cubre `OutboxIT.aBatchLargerThanTheReactorPrefetchIsSentCompletely`
+con 40 pendientes. Los tests con mocks (`Flux.just(...)`) no podían detectarlo: hace falta
+la base real y más filas que el *prefetch* del operador.
+
+**Costo:** la transacción queda abierta mientras se envía a RabbitMQ y ocupa una conexión
+de la base. Normalmente son milisegundos; el peor caso es el timeout de confirmación (10 s)
+por mensaje. Es una sola conexión y solo en la instancia que tiene el lock. Además, si la
+app se apaga a mitad de un lote, la transacción se cancela con ROLLBACK y se reenvía ese
+lote al volver: sigue siendo "al menos una vez", y se acota con el apagado ordenado
+pendiente.
+
+**Preguntas de entrevista:**
+
+- *¿Cómo coordinás varias instancias sin que se hablen?* A través de un recurso compartido
+  que garantice exclusión: acá, un advisory lock de PostgreSQL. Otras opciones son un lock
+  en Redis o una elección de líder (ZooKeeper, Kubernetes Lease).
+- *¿Qué es un advisory lock?* Un lock con nombre que la aplicación pide y PostgreSQL
+  administra, sin relación con ninguna fila. `pg_try_*` no espera; `*_xact_*` se libera al
+  terminar la transacción.
+- *¿`SKIP LOCKED` o un solo consumidor?* `SKIP LOCKED` reparte el trabajo y escala, pero
+  pierde el orden global. Un consumidor único conserva el orden y no escala. Depende de si
+  los consumidores toleran desorden.
+- *¿Por qué el outbox es "al menos una vez" y no "exactamente una vez"?* Porque la base y
+  el broker no comparten transacción: siempre hay un instante entre enviar y marcar. Se
+  completa con consumidores idempotentes.
+- *¿Qué hace `concatMap` y en qué se diferencia de `flatMap`?* Procesa los elementos de a
+  uno y espera a que termine cada operación antes de empezar la siguiente, así que mantiene
+  el orden. `flatMap` las lanza en paralelo y pueden terminar en cualquier orden.
+- *¿Por qué no conviene escribir mientras leés un resultado en la misma transacción
+  reactiva?* Porque hay una sola conexión: el `SELECT` en streaming la ocupa hasta que se
+  consuman sus filas, y el `UPDATE` queda esperando detrás. Se lee el lote acotado completo
+  (`collectList`) y después se escribe.

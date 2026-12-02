@@ -6,6 +6,7 @@ import com.trianova.catalog.domain.common.PublicationStatus;
 import com.trianova.catalog.domain.common.event.DomainEvent;
 import com.trianova.catalog.domain.common.event.EventPublisher;
 import com.trianova.catalog.domain.common.ex.BusinessException;
+import com.trianova.catalog.usecase.PassThroughTransactions;
 import com.trianova.catalog.domain.plan.Plan;
 import com.trianova.catalog.domain.plan.event.PlanChanged;
 import com.trianova.catalog.domain.plan.gateway.PlanGateway;
@@ -51,7 +52,7 @@ class AgentUseCaseTest {
     void setUp() {
         // Los mocks no ejecutan métodos default: se delega en la implementación real del puerto.
         lenient().when(agentGateway.findByIdOrSlug(anyString())).thenCallRealMethod();
-        useCase = new AgentUseCase(agentGateway, planGateway, eventPublisher);
+        useCase = new AgentUseCase(agentGateway, planGateway, eventPublisher, new PassThroughTransactions());
     }
 
     private Agent draftAgent() {
@@ -78,6 +79,32 @@ class AgentUseCaseTest {
 
     private Plan publishedPlan() {
         return Plan.builder().id("p1").agentId("a1").name("Pro").status(PublicationStatus.PUBLISHED).build();
+    }
+
+    @Test
+    void updateAgentWithTheCurrentVersionReplacesItsEditableFields() {
+        when(agentGateway.findById("a1")).thenReturn(Mono.just(draftAgent().toBuilder().version(2L).build()));
+        when(agentGateway.save(any(Agent.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        Agent data = Agent.builder().name("Sales Assistant Pro").description("New").category("SALES").build();
+
+        StepVerifier.create(useCase.updateAgent("a1", 2L, data))
+                .expectNextMatches(a -> a.getName().equals("Sales Assistant Pro")
+                        && a.getDescription().equals("New")
+                        && a.getCategory().equals("SALES")
+                        && a.getSlug().equals("asistente-ventas")
+                        && a.getUpdatedAt() != null)
+                .verifyComplete();
+    }
+
+    @Test
+    void updateAgentWithAStaleVersionFailsWithoutSaving() {
+        when(agentGateway.findById("a1")).thenReturn(Mono.just(draftAgent().toBuilder().version(3L).build()));
+
+        StepVerifier.create(useCase.updateAgent("a1", 2L, Agent.builder().name("Sales Assistant Pro").build()))
+                .expectErrorMatches(e -> isError(e, BusinessException.Type.CONCURRENT_MODIFICATION))
+                .verify();
+
+        verify(agentGateway, never()).save(any());
     }
 
     @Test
@@ -143,7 +170,7 @@ class AgentUseCaseTest {
 
     @Test
     void publishAgentSucceedsWhenItHasPublishedPlan() {
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(draftAgent()));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(draftAgent()));
         when(planGateway.findPublishedByAgentId("a1")).thenReturn(Flux.just(publishedPlan()));
         when(agentGateway.save(any(Agent.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
@@ -154,7 +181,7 @@ class AgentUseCaseTest {
 
     @Test
     void publishAgentFailsWithoutPublishedPlan() {
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(draftAgent()));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(draftAgent()));
         when(planGateway.findPublishedByAgentId("a1")).thenReturn(Flux.empty());
 
         StepVerifier.create(useCase.publishAgent("a1"))
@@ -165,13 +192,24 @@ class AgentUseCaseTest {
 
     @Test
     void publishAgentValidatesStateBeforeLookingAtPlans() {
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(publishedAgent()));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(publishedAgent()));
 
         StepVerifier.create(useCase.publishAgent("a1"))
                 .expectErrorMatches(e -> isError(e, BusinessException.Type.INVALID_STATE_TRANSITION))
                 .verify();
 
         verify(planGateway, never()).findPublishedByAgentId(anyString());
+    }
+
+    @Test
+    void publishUnknownAgentFailsWithNotFound() {
+        when(agentGateway.findByIdForUpdate("x")).thenReturn(Mono.empty());
+
+        StepVerifier.create(useCase.publishAgent("x"))
+                .expectErrorMatches(e -> isError(e, BusinessException.Type.AGENT_NOT_FOUND))
+                .verify();
+
+        verify(agentGateway, never()).save(any());
     }
 
     @Test
@@ -199,7 +237,7 @@ class AgentUseCaseTest {
 
     @Test
     void restoreAgentPublishesArchivedAgentWithPublishedPlan() {
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(archivedAgent()));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(archivedAgent()));
         when(planGateway.findPublishedByAgentId("a1")).thenReturn(Flux.just(publishedPlan()));
         when(agentGateway.save(any(Agent.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
@@ -210,7 +248,7 @@ class AgentUseCaseTest {
 
     @Test
     void restoreAgentFailsWithoutPublishedPlan() {
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(archivedAgent()));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(archivedAgent()));
         when(planGateway.findPublishedByAgentId("a1")).thenReturn(Flux.empty());
 
         StepVerifier.create(useCase.restoreAgent("a1"))
@@ -222,7 +260,7 @@ class AgentUseCaseTest {
 
     @Test
     void restoreAgentFailsWhenNotArchived() {
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(publishedAgent()));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(publishedAgent()));
 
         StepVerifier.create(useCase.restoreAgent("a1"))
                 .expectErrorMatches(e -> isError(e, BusinessException.Type.INVALID_STATE_TRANSITION))
@@ -230,8 +268,8 @@ class AgentUseCaseTest {
     }
 
     @Test
-    void deleteDraftAgentDeletesItsPlansFirstAndThenTheAgent() {
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(draftAgent()));
+    void deleteDraftAgentLocksItThenDeletesItsPlansAndThenTheAgent() {
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(draftAgent()));
         when(planGateway.findByAgentId("a1")).thenReturn(Flux.empty());
         when(planGateway.deleteByAgentId("a1")).thenReturn(Mono.empty());
         when(agentGateway.deleteById("a1")).thenReturn(Mono.empty());
@@ -239,13 +277,14 @@ class AgentUseCaseTest {
         StepVerifier.create(useCase.deleteAgent("a1")).verifyComplete();
 
         InOrder order = inOrder(planGateway, agentGateway);
+        order.verify(agentGateway).findByIdForUpdate("a1");
         order.verify(planGateway).deleteByAgentId("a1");
         order.verify(agentGateway).deleteById("a1");
     }
 
     @Test
     void deleteAgentFailsWhenNotDraft() {
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(publishedAgent()));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(publishedAgent()));
 
         StepVerifier.create(useCase.deleteAgent("a1"))
                 .expectErrorMatches(e -> isError(e, BusinessException.Type.CANNOT_DELETE_NON_DRAFT))
@@ -258,7 +297,7 @@ class AgentUseCaseTest {
 
     @Test
     void deleteUnknownAgentFailsWithNotFound() {
-        when(agentGateway.findById("x")).thenReturn(Mono.empty());
+        when(agentGateway.findByIdForUpdate("x")).thenReturn(Mono.empty());
 
         StepVerifier.create(useCase.deleteAgent("x"))
                 .expectErrorMatches(e -> isError(e, BusinessException.Type.AGENT_NOT_FOUND))
@@ -269,7 +308,7 @@ class AgentUseCaseTest {
     void deleteAgentEmitsDeletedForEachOfItsPlans() {
         Plan p1 = Plan.builder().id("p1").agentId("a1").name("Starter").status(PublicationStatus.DRAFT).build();
         Plan p2 = Plan.builder().id("p2").agentId("a1").name("Pro").status(PublicationStatus.PUBLISHED).build();
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(draftAgent()));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(draftAgent()));
         when(planGateway.findByAgentId("a1")).thenReturn(Flux.just(p1, p2));
         when(planGateway.deleteByAgentId("a1")).thenReturn(Mono.empty());
         when(agentGateway.deleteById("a1")).thenReturn(Mono.empty());

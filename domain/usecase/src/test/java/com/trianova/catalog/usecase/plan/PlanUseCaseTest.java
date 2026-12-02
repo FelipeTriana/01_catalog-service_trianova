@@ -6,6 +6,7 @@ import com.trianova.catalog.domain.common.Money;
 import com.trianova.catalog.domain.common.PublicationStatus;
 import com.trianova.catalog.domain.common.event.EventPublisher;
 import com.trianova.catalog.domain.common.ex.BusinessException;
+import com.trianova.catalog.usecase.PassThroughTransactions;
 import com.trianova.catalog.domain.plan.BillingCycle;
 import com.trianova.catalog.domain.plan.Feature;
 import com.trianova.catalog.domain.plan.Plan;
@@ -55,7 +56,7 @@ class PlanUseCaseTest {
         // Los mocks no ejecutan métodos default: se delega en la implementación real del puerto.
         lenient().when(agentGateway.findByIdOrSlug(anyString())).thenCallRealMethod();
         lenient().when(eventPublisher.publish(any())).thenReturn(Mono.empty());
-        useCase = new PlanUseCase(planGateway, agentGateway, eventPublisher);
+        useCase = new PlanUseCase(planGateway, agentGateway, eventPublisher, new PassThroughTransactions());
     }
 
     private Price monthly(String amount) {
@@ -162,6 +163,7 @@ class PlanUseCaseTest {
     void updatePlanReplacesNameDescriptionAndFeaturesButKeepsPrices() {
         Plan existing = draftPlanWithPrice().toBuilder()
                 .feature(new Feature("OLD", "Old", null, null))
+                .version(3L)
                 .build();
         Plan data = Plan.builder()
                 .name("Pro Plus").description("Nueva")
@@ -170,7 +172,7 @@ class PlanUseCaseTest {
         when(planGateway.findById("p1")).thenReturn(Mono.just(existing));
         when(planGateway.save(any(Plan.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
-        StepVerifier.create(useCase.updatePlan("p1", data))
+        StepVerifier.create(useCase.updatePlan("p1", 3L, data))
                 .expectNextMatches(p -> p.getName().equals("Pro Plus")
                         && p.getDescription().equals("Nueva")
                         && p.getFeatures().size() == 1
@@ -178,6 +180,19 @@ class PlanUseCaseTest {
                         && p.getPrices().size() == 1
                         && p.getUpdatedAt() != null)
                 .verifyComplete();
+    }
+
+    @Test
+    void updatePlanWithAStaleVersionFailsWithoutSavingOrEmitting() {
+        when(planGateway.findById("p1")).thenReturn(Mono.just(draftPlanWithPrice().toBuilder().version(4L).build()));
+
+        StepVerifier.create(useCase.updatePlan("p1", 3L, Plan.builder().name("Pro Plus").build()))
+                .expectErrorMatches(e -> e instanceof BusinessException be
+                        && be.getType() == BusinessException.Type.CONCURRENT_MODIFICATION)
+                .verify();
+
+        verify(planGateway, never()).save(any());
+        verify(eventPublisher, never()).publish(any());
     }
 
     @Test
@@ -205,7 +220,7 @@ class PlanUseCaseTest {
     @Test
     void archivePlanSucceedsWhenPublishedAgentKeepsAnotherPublishedPlan() {
         when(planGateway.findById("p1")).thenReturn(Mono.just(publishedPlan("p1")));
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.PUBLISHED)));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.PUBLISHED)));
         when(planGateway.findPublishedByAgentId("a1"))
                 .thenReturn(Flux.just(publishedPlan("p1"), publishedPlan("p2")));
         when(planGateway.save(any(Plan.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
@@ -218,7 +233,7 @@ class PlanUseCaseTest {
     @Test
     void archivePlanFailsWhenItIsTheLastPublishedPlanOfAPublishedAgent() {
         when(planGateway.findById("p1")).thenReturn(Mono.just(publishedPlan("p1")));
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.PUBLISHED)));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.PUBLISHED)));
         when(planGateway.findPublishedByAgentId("a1")).thenReturn(Flux.just(publishedPlan("p1")));
 
         StepVerifier.create(useCase.archivePlan("p1"))
@@ -229,9 +244,22 @@ class PlanUseCaseTest {
     }
 
     @Test
+    void archivePlanFailsWithNotFoundWhenThePlanWasDeletedWhileWaitingForTheLock() {
+        when(planGateway.findById("p1")).thenReturn(Mono.just(publishedPlan("p1"))).thenReturn(Mono.empty());
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.empty());
+
+        StepVerifier.create(useCase.archivePlan("p1"))
+                .expectErrorMatches(e -> isError(e, BusinessException.Type.PLAN_NOT_FOUND))
+                .verify();
+
+        verify(planGateway, never()).save(any());
+        verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
     void archiveLastPlanIsAllowedWhenAgentIsNotPublished() {
         when(planGateway.findById("p1")).thenReturn(Mono.just(publishedPlan("p1")));
-        when(agentGateway.findById("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.DRAFT)));
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.just(agentIn(PublicationStatus.DRAFT)));
         when(planGateway.save(any(Plan.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
         StepVerifier.create(useCase.archivePlan("p1"))
@@ -334,10 +362,10 @@ class PlanUseCaseTest {
 
     @Test
     void updatePlanEmitsUpdated() {
-        when(planGateway.findById("p1")).thenReturn(Mono.just(draftPlanWithPrice()));
+        when(planGateway.findById("p1")).thenReturn(Mono.just(draftPlanWithPrice().toBuilder().version(0L).build()));
         saveEchoesItsArgument();
 
-        StepVerifier.create(useCase.updatePlan("p1", Plan.builder().name("Pro+").build()))
+        StepVerifier.create(useCase.updatePlan("p1", 0L, Plan.builder().name("Pro+").build()))
                 .expectNextCount(1).verifyComplete();
 
         assertPlanChanged(PlanChanged.ChangeType.UPDATED);
@@ -356,7 +384,7 @@ class PlanUseCaseTest {
     @Test
     void archivePlanEmitsArchived() {
         when(planGateway.findById("p1")).thenReturn(Mono.just(draftPlanWithPrice().publish()));
-        when(agentGateway.findById("a1")).thenReturn(Mono.empty());
+        when(agentGateway.findByIdForUpdate("a1")).thenReturn(Mono.empty());
         saveEchoesItsArgument();
 
         StepVerifier.create(useCase.archivePlan("p1")).expectNextCount(1).verifyComplete();

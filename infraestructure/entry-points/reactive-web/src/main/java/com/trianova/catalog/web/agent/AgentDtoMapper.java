@@ -40,6 +40,7 @@ final class AgentDtoMapper {
                 agent.getCategory(),
                 agent.getStatus() == null ? null : agent.getStatus().name(),
                 agent.getCreatedAt(),
-                agent.getUpdatedAt());
+                agent.getUpdatedAt(),
+                agent.getVersion());
     }
 }

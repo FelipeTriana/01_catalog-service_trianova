@@ -2,6 +2,7 @@ package com.trianova.catalog.r2dbc.agent;
 
 import com.trianova.catalog.domain.agent.Agent;
 import com.trianova.catalog.domain.common.PublicationStatus;
+import com.trianova.catalog.domain.common.ex.BusinessException;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -77,7 +78,23 @@ class AgentRepositoryAdapterIT {
 
         Agent saved = adapter.save(draft("a2", "slug-2")).block();
         StepVerifier.create(adapter.save(saved.publish()).then(adapter.findById("a2")))
-                .expectNextMatches(a -> a.getStatus() == PublicationStatus.PUBLISHED)
+                .expectNextMatches(a -> a.getStatus() == PublicationStatus.PUBLISHED && a.getVersion() == 1L)
+                .verifyComplete();
+    }
+
+    @Test
+    void savingAStaleCopyFailsWithConcurrentModificationAndKeepsTheNewerChange() {
+        AgentRepositoryAdapter adapter = adapter();
+        Agent original = adapter.save(draft("lock-a1", "lock-slug-1")).block();
+
+        adapter.save(original.toBuilder().name("First").build()).block();
+
+        StepVerifier.create(adapter.save(original.toBuilder().name("Stale").build()))
+                .expectErrorMatches(e -> e instanceof BusinessException be
+                        && be.getType() == BusinessException.Type.CONCURRENT_MODIFICATION)
+                .verify();
+        StepVerifier.create(adapter.findById("lock-a1"))
+                .expectNextMatches(a -> a.getName().equals("First") && a.getVersion() == 1L)
                 .verifyComplete();
     }
 

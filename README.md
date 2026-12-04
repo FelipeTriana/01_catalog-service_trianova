@@ -79,16 +79,19 @@ archivan a la vez los dos últimos planes publicados, uno recibe 200 y el otro 4
 # Infraestructura local: PostgreSQL 16 y RabbitMQ (consola en http://localhost:15672, guest/guest)
 docker compose up -d
 
-# Arranca en http://localhost:8080; Flyway aplica V1..V4 al iniciar
-./gradlew :applications-app-service:bootRun
+# Arranca en http://localhost:8080; Flyway aplica V1..V4 al iniciar.
+# El perfil local usa las credenciales de docker-compose; solo para tu máquina.
+./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
 
 # Salud
 curl http://localhost:8080/actuator/health
 ```
 
-Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), `DB_NAME`,
-`DB_USER` y `DB_PASSWORD` (catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672),
-`RABBIT_USER` y `RABBIT_PASSWORD` (guest), `SERVER_PORT` (8080).
+Variables obligatorias fuera del perfil local (sin ellas el arranque falla): `DB_USER`,
+`DB_PASSWORD`, `RABBIT_USER` y `RABBIT_PASSWORD`.
+
+Variables opcionales (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), `DB_NAME`
+(catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672), `SERVER_PORT` (8080).
 
 ## Comandos
 
@@ -115,3 +118,4 @@ Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [x] Concurrencia: bloqueo optimista con `@Version` e `If-Match` (sin actualizaciones perdidas).
 - [x] Concurrencia: bloqueo pesimista del agente al validar sus planes publicados (sin *write skew*).
 - [x] Concurrencia: un solo relay activo con advisory lock (sin envíos duplicados entre instancias).
+- [x] Configuración: credenciales obligatorias y puertos de la infraestructura local solo en `127.0.0.1`.

@@ -34,6 +34,7 @@
 26. [Actualización perdida: bloqueo optimista con `@Version`, ETag e `If-Match`](#26-actualización-perdida-bloqueo-optimista-con-version-etag-e-if-match)
 27. [Invariante entre filas: *write skew* y `SELECT ... FOR UPDATE`](#27-invariante-entre-filas-write-skew-y-select--for-update)
 28. [Varias instancias y un solo relay: advisory lock de PostgreSQL](#28-varias-instancias-y-un-solo-relay-advisory-lock-de-postgresql)
+29. [Credenciales obligatorias: quitar el valor por defecto no basta](#29-credenciales-obligatorias-quitar-el-valor-por-defecto-no-basta)
 
 ---
 
@@ -1228,3 +1229,71 @@ pendiente.
   reactiva?* Porque hay una sola conexión: el `SELECT` en streaming la ocupa hasta que se
   consuman sus filas, y el `UPDATE` queda esperando detrás. Se lee el lote acotado completo
   (`collectList`) y después se escribe.
+
+---
+
+## 29. Credenciales obligatorias: quitar el valor por defecto no basta
+
+**Problema:** el `application.yml` tenía `${DB_PASSWORD:catalog}` y
+`${RABBIT_PASSWORD:guest}`. Si en un servidor alguien olvidaba las variables, la app
+arrancaba igual con contraseñas de ejemplo y nadie se enteraba. Además, `docker-compose`
+publicaba PostgreSQL y RabbitMQ en `0.0.0.0`, es decir, en todas las interfaces de red.
+
+**La sorpresa:** al quitar el valor por defecto, la app **no** dice "falta la variable".
+Al enlazar la configuración (`spring.r2dbc.*`, `spring.flyway.*`), Spring Boot ignora los
+placeholders que no puede resolver y deja el texto tal cual:
+
+```
+FATAL: password authentication failed for user "${DB_USER}"
+```
+
+El usuario es literalmente `${DB_USER}`. Parece un problema de contraseña y es una variable
+sin definir.
+
+**Solución:** exigir las propiedades antes de que nada se conecte.
+
+```java
+@Bean
+static BeanFactoryPostProcessor requireCredentials(Environment environment) {
+    return beanFactory -> REQUIRED.forEach(environment::getRequiredProperty);
+}
+```
+
+El arranque falla con `Could not resolve placeholder 'DB_USER' in value "${DB_USER}"`.
+
+- **`BeanFactoryPostProcessor`:** corre antes de que Spring cree los beans, o sea antes de
+  Flyway y de RabbitMQ. Es `static` para que Spring no tenga que crear la clase antes.
+- **`getRequiredProperty`:** a diferencia del enlace de configuración, resuelve los
+  placeholders de forma estricta.
+- **Se validan las propiedades `spring.*`, no las variables `DB_*`:** quien configure con
+  `SPRING_R2DBC_PASSWORD` también cumple.
+- **Excepción:** si `spring.rabbitmq.addresses` trae `amqp://usuario:clave@host`, Spring toma
+  las credenciales de la URI y no se exigen las del broker.
+- **El test quita las variables del sistema operativo.** `ApplicationContextRunner` lee el
+  entorno real: con `DB_USER` definido en la máquina o en CI, el resultado cambiaría.
+
+**Desarrollo local:** las credenciales de `docker-compose` viven en
+`application-local.yml` y hay que pedirlas a propósito:
+
+```bash
+./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
+```
+
+No se activa solo: así es evidente cuándo se usan contraseñas de ejemplo. Nunca debe
+activarse en un entorno desplegado.
+
+**Puertos:** `"127.0.0.1:5432:5432"` publica el puerto solo para la propia máquina. Con
+`"5432:5432"` queda abierto a cualquiera que alcance el equipo por red. El cambio se aplica
+al recrear los contenedores (`docker compose up -d`).
+
+**Preguntas de entrevista:**
+
+- *¿Por qué no conviene un valor por defecto para una contraseña?* Porque convierte un
+  error de configuración en un servicio inseguro que parece sano. Mejor fallar al arrancar
+  (*fail fast*).
+- *¿Qué hace `${VAR:default}` en Spring?* Usa la variable si existe y, si no, el valor tras
+  los dos puntos.
+- *¿Qué es un `BeanFactoryPostProcessor`?* Un componente que se ejecuta cuando Spring ya
+  conoce las definiciones de los beans pero todavía no creó ninguno.
+- *¿Dónde deben vivir los secretos en producción?* Fuera del repositorio: variables de
+  entorno inyectadas por la plataforma o un gestor de secretos.

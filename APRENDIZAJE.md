@@ -34,6 +34,10 @@
 26. [Actualización perdida: bloqueo optimista con `@Version`, ETag e `If-Match`](#26-actualización-perdida-bloqueo-optimista-con-version-etag-e-if-match)
 27. [Invariante entre filas: *write skew* y `SELECT ... FOR UPDATE`](#27-invariante-entre-filas-write-skew-y-select--for-update)
 28. [Varias instancias y un solo relay: advisory lock de PostgreSQL](#28-varias-instancias-y-un-solo-relay-advisory-lock-de-postgresql)
+29. [Credenciales obligatorias: quitar el valor por defecto no basta](#29-credenciales-obligatorias-quitar-el-valor-por-defecto-no-basta)
+30. [Readiness y liveness: "estoy viva" no es "estoy lista"](#30-readiness-y-liveness-estoy-viva-no-es-estoy-lista)
+31. [Tope de espera de locks: `lockWaitTimeout` y `RESOURCE_BUSY`](#31-tope-de-espera-de-locks-lockwaittimeout-y-resource_busy)
+32. [Dockerfile y CI con GitHub Actions](#32-dockerfile-y-ci-con-github-actions)
 
 ---
 
@@ -1228,3 +1232,224 @@ pendiente.
   reactiva?* Porque hay una sola conexión: el `SELECT` en streaming la ocupa hasta que se
   consuman sus filas, y el `UPDATE` queda esperando detrás. Se lee el lote acotado completo
   (`collectList`) y después se escribe.
+
+---
+
+## 29. Credenciales obligatorias: quitar el valor por defecto no basta
+
+**Problema:** el `application.yml` tenía `${DB_PASSWORD:catalog}` y
+`${RABBIT_PASSWORD:guest}`. Si en un servidor alguien olvidaba las variables, la app
+arrancaba igual con contraseñas de ejemplo y nadie se enteraba. Además, `docker-compose`
+publicaba PostgreSQL y RabbitMQ en `0.0.0.0`, es decir, en todas las interfaces de red.
+
+**La sorpresa:** al quitar el valor por defecto, la app **no** dice "falta la variable".
+Al enlazar la configuración (`spring.r2dbc.*`, `spring.flyway.*`), Spring Boot ignora los
+placeholders que no puede resolver y deja el texto tal cual:
+
+```
+FATAL: password authentication failed for user "${DB_USER}"
+```
+
+El usuario es literalmente `${DB_USER}`. Parece un problema de contraseña y es una variable
+sin definir.
+
+**Solución:** exigir las propiedades antes de que nada se conecte.
+
+```java
+@Bean
+static BeanFactoryPostProcessor requireCredentials(Environment environment) {
+    return beanFactory -> REQUIRED.forEach(environment::getRequiredProperty);
+}
+```
+
+El arranque falla con `Could not resolve placeholder 'DB_USER' in value "${DB_USER}"`.
+
+- **`BeanFactoryPostProcessor`:** corre antes de que Spring cree los beans, o sea antes de
+  Flyway y de RabbitMQ. Es `static` para que Spring no tenga que crear la clase antes.
+- **`getRequiredProperty`:** a diferencia del enlace de configuración, resuelve los
+  placeholders de forma estricta.
+- **Se validan las propiedades `spring.*`, no las variables `DB_*`:** quien configure con
+  `SPRING_R2DBC_PASSWORD` también cumple.
+- **Excepción:** si `spring.rabbitmq.addresses` trae `amqp://usuario:clave@host`, Spring toma
+  las credenciales de la URI y no se exigen las del broker.
+- **El test quita las variables del sistema operativo.** `ApplicationContextRunner` lee el
+  entorno real: con `DB_USER` definido en la máquina o en CI, el resultado cambiaría.
+
+**Desarrollo local:** las credenciales de `docker-compose` viven en
+`application-local.yml` y hay que pedirlas a propósito:
+
+```bash
+./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
+```
+
+No se activa solo: así es evidente cuándo se usan contraseñas de ejemplo. Nunca debe
+activarse en un entorno desplegado.
+
+**Puertos:** `"127.0.0.1:5432:5432"` publica el puerto solo para la propia máquina. Con
+`"5432:5432"` queda abierto a cualquiera que alcance el equipo por red. El cambio se aplica
+al recrear los contenedores (`docker compose up -d`).
+
+**Preguntas de entrevista:**
+
+- *¿Por qué no conviene un valor por defecto para una contraseña?* Porque convierte un
+  error de configuración en un servicio inseguro que parece sano. Mejor fallar al arrancar
+  (*fail fast*).
+- *¿Qué hace `${VAR:default}` en Spring?* Usa la variable si existe y, si no, el valor tras
+  los dos puntos.
+- *¿Qué es un `BeanFactoryPostProcessor`?* Un componente que se ejecuta cuando Spring ya
+  conoce las definiciones de los beans pero todavía no creó ninguno.
+- *¿Dónde deben vivir los secretos en producción?* Fuera del repositorio: variables de
+  entorno inyectadas por la plataforma o un gestor de secretos.
+
+---
+
+## 30. Readiness y liveness: "estoy viva" no es "estoy lista"
+
+**Problema:** con la base apagada, `GET /actuator/health/readiness` respondía **200 UP**.
+Una plataforma como Kubernetes seguía mandando tráfico a una instancia que solo podía
+devolver errores. El health general (`/actuator/health`) sí mostraba `DOWN`, pero las
+plataformas preguntan por *readiness*.
+
+Son dos preguntas distintas:
+
+| Sonda | Pregunta | Si falla, la plataforma... |
+|---|---|---|
+| *liveness* | ¿El proceso sigue sano? | **reinicia** la instancia |
+| *readiness* | ¿Puede atender tráfico ahora? | **deja de mandarle** tráfico |
+
+**Solución:** por defecto, el grupo *readiness* solo incluye el estado interno de la
+aplicación. Se le agrega la base:
+
+```yaml
+management:
+  endpoint:
+    health:
+      group:
+        readiness:
+          include: readinessState,r2dbc
+```
+
+```
+Base caída:  readiness -> 503 DOWN  (no le manden tráfico)
+             liveness  -> 200 UP    (no la reinicien)
+```
+
+**Decisiones:**
+
+- **La base no entra en *liveness*.** Reiniciar la app no arregla una base caída; con ella
+  en *liveness*, la plataforma reiniciaría todas las instancias en bucle.
+- **RabbitMQ no entra en *readiness*.** Sin broker la API sigue guardando cambios y los
+  eventos esperan en el outbox (entrada 24). Incluirlo sacaría de servicio algo que
+  funciona.
+
+Lo cubre `DatabaseReadinessIT`, que apaga su propio PostgreSQL.
+
+**Preguntas de entrevista:**
+
+- *¿Diferencia entre liveness y readiness?* La primera decide si reiniciar; la segunda, si
+  enviar tráfico.
+- *¿Qué dependencias van en readiness?* Las que son imprescindibles para atender. Una
+  dependencia que se puede diferir (acá, el broker gracias al outbox) queda fuera.
+- *¿Por qué es peligroso poner la base en liveness?* Una caída de la base provocaría
+  reinicios masivos que no la solucionan y empeoran la recuperación.
+
+---
+
+## 31. Tope de espera de locks: `lockWaitTimeout` y `RESOURCE_BUSY`
+
+**Problema:** si una transacción retenía la fila de un agente (entrada 27), cualquier otra
+que pidiera el `FOR UPDATE` esperaba **sin límite**, ocupando una conexión del pool (10 por
+defecto). Con unas pocas atascadas, el servicio entero se quedaba sin conexiones.
+
+**Solución:**
+
+```yaml
+spring:
+  r2dbc:
+    properties:
+      lockWaitTimeout: PT5S   # PostgreSQL: lock_timeout
+```
+
+Pasados 5 s, PostgreSQL cancela la sentencia (`canceling statement due to lock timeout`,
+SQLSTATE `55P03`) y los adaptadores la traducen a `RESOURCE_BUSY` (409, "reintentar").
+
+**La sorpresa:** Spring no la envuelve en `PessimisticLockingFailureException`, como se
+podría suponer, sino en `DataAccessResourceFailureException`, que también representa fallos
+de conexión. Por eso se filtra por el SQLSTATE de la causa: una base caída no debe
+disfrazarse de "recurso ocupado".
+
+```java
+return error.getCause() instanceof R2dbcException cause && "55P03".equals(cause.getSqlState());
+```
+
+**Decisiones:**
+
+- **Un error nuevo y no `CONCURRENT_MODIFICATION`:** "alguien ya lo cambió, recarga" y
+  "alguien lo está usando, reintenta" son situaciones distintas.
+- **El límite vale para toda espera de lock, así que la traducción también.** La primera
+  versión solo traducía el `FOR UPDATE` del agente. Un `PUT` o un archivado del mismo
+  agente hacen un `UPDATE` que espera ese mismo lock y habrían salido como 500, cuando
+  antes esperaban y terminaban bien. Ahora `LockTimeouts` envuelve todas las escrituras
+  de agentes y planes.
+
+**Preguntas de entrevista:**
+
+- *¿Qué diferencia hay entre `lock_timeout` y `statement_timeout`?* El primero limita
+  cuánto se espera un lock; el segundo, cuánto dura la sentencia completa.
+- *¿Por qué mirar el SQLSTATE y no el mensaje?* El código es estable; el texto cambia con
+  el idioma y la versión del servidor.
+- *¿Qué ocurre sin ningún tope?* Las peticiones atascadas acumulan conexiones hasta agotar
+  el pool.
+
+---
+
+## 32. Dockerfile y CI con GitHub Actions
+
+**Problema:** el servicio solo corría con `./gradlew bootRun` en una máquina de desarrollo,
+y los tests solo se ejecutaban si alguien se acordaba.
+
+**Imagen (`Dockerfile`):** dos etapas.
+
+| Etapa | Contiene | Llega a producción |
+|---|---|---|
+| `build` | JDK 21 y el código; genera el jar | No |
+| final | JRE 21 y el jar | Sí |
+
+- La app corre con un usuario sin privilegios (`app`).
+- `application-local.yml` se borra antes de compilar: las claves de desarrollo no viajan.
+- Sin las variables de credenciales, el contenedor no arranca (entrada 29).
+
+**Pipeline (`.github/workflows/ci.yml`):**
+
+```
+push a develop o PR a main:  test (./gradlew check) -> image (construye, no publica)
+push a main:                 test                   -> image (construye y publica en GHCR)
+```
+
+`image` depende de `test` (`needs`): si un test falla, no hay imagen. La imagen se etiqueta
+con el SHA del commit, así se sabe exactamente qué código contiene. `GITHUB_TOKEN` lo crea
+GitHub en cada ejecución; no hay contraseñas guardadas.
+
+**Trampas de venir de Windows:**
+
+- Git había guardado `gradlew` sin permiso de ejecución; en Linux fallaba. Se corrige con
+  `git update-index --chmod=+x gradlew`.
+- La copia local tenía fines de línea CRLF, que rompen un script de shell dentro de Docker.
+  `.gitattributes` fuerza LF para `gradlew`.
+
+**Verde sin haber probado nada.** Las pruebas de integración usan
+`disabledWithoutDocker = true`: si Testcontainers no logra hablar con Docker, se **saltan**
+en lugar de fallar, y el pipeline publicaría una imagen sin haberlas ejecutado. Dos
+medidas: Testcontainers subió de 1.20.3 a 1.21.4 (las versiones viejas no hablan con los
+Docker más nuevos) y un paso del pipeline falla si alguna prueba quedó saltada.
+
+**Preguntas de entrevista:**
+
+- *¿Por qué un build multietapa?* La imagen final no lleva compilador ni código fuente:
+  pesa menos y expone menos.
+- *¿Por qué no correr como root en un contenedor?* Si alguien explota la app, tiene menos
+  permisos.
+- *¿Diferencia entre CI y CD?* CI integra y verifica cada cambio; CD lo entrega o lo
+  despliega. Aquí hay CI y publicación de la imagen; el despliegue aún no.
+- *¿Por qué etiquetar con el SHA y no solo `latest`?* `latest` cambia; el SHA permite saber
+  qué hay desplegado y volver atrás.

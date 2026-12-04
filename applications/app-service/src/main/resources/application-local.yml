@@ -1,0 +1,13 @@
+# Solo para desarrollo local, con la infraestructura de docker-compose:
+# ./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
+# Nunca activar este perfil en un entorno desplegado.
+spring:
+  r2dbc:
+    username: catalog
+    password: catalog
+  flyway:
+    user: catalog
+    password: catalog
+  rabbitmq:
+    username: guest
+    password: guest

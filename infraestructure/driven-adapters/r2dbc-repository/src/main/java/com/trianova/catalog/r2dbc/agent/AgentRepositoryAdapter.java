@@ -4,6 +4,7 @@ import com.trianova.catalog.domain.agent.Agent;
 import com.trianova.catalog.domain.agent.gateway.AgentGateway;
 import com.trianova.catalog.domain.common.PublicationStatus;
 import com.trianova.catalog.domain.common.ex.BusinessException;
+import com.trianova.catalog.r2dbc.LockTimeouts;
 import com.trianova.catalog.r2dbc.commons.AdapterOperations;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.r2dbc.core.R2dbcEntityTemplate;
@@ -34,7 +35,7 @@ public class AgentRepositoryAdapter
 
     @Override
     public Mono<Agent> findByIdForUpdate(String id) {
-        return mapOne(repository.findByIdForUpdate(id));
+        return LockTimeouts.asResourceBusy(mapOne(repository.findByIdForUpdate(id)));
     }
 
     @Override
@@ -55,9 +56,14 @@ public class AgentRepositoryAdapter
     /** Traduce el choque de versiones de Spring Data al error de dominio, igual que PlanRepositoryAdapter. */
     @Override
     public Mono<Agent> save(Agent agent) {
-        return super.save(agent)
+        return LockTimeouts.asResourceBusy(super.save(agent))
                 .onErrorMap(OptimisticLockingFailureException.class,
                         e -> BusinessException.Type.CONCURRENT_MODIFICATION.build());
+    }
+
+    @Override
+    public Mono<Void> deleteById(String id) {
+        return LockTimeouts.asResourceBusy(super.deleteById(id));
     }
 
     static AgentData dataFrom(Agent a) {

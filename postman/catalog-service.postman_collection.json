@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Trianova - Catalog Service",
-    "description": "Colección para probar catalog-service en local.\n\n1. `docker compose up -d`\n2. `./gradlew :applications-app-service:bootRun`\n3. Run collection (en orden). Se puede correr varias veces: el slug es único en cada corrida.\n\nLos eventos se ven en la consola de RabbitMQ (http://localhost:15672, guest/guest), exchange trianova.events: enlazá una cola a catalog.# para leerlos.",
+    "description": "Colección para probar catalog-service en local.\n\n1. `docker compose up -d`\n2. `./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'`\n3. Run collection (en orden). Se puede correr varias veces: el slug es único en cada corrida.\n\nLos eventos se ven en la consola de RabbitMQ (http://localhost:15672, guest/guest), exchange trianova.events: enlazá una cola a catalog.# para leerlos.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [

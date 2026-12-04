@@ -1,5 +1,6 @@
 # Infraestructura local para correr el servicio: `docker compose up -d`
-# y luego `./gradlew :applications-app-service:bootRun`.
+# y luego `./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'`.
+# Los puertos escuchan solo en 127.0.0.1: nadie más en la red puede conectarse.
 services:
   postgres:
     image: postgres:16-alpine
@@ -8,7 +9,7 @@ services:
       POSTGRES_USER: catalog
       POSTGRES_PASSWORD: catalog
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - catalog-pg:/var/lib/postgresql/data
     healthcheck:
@@ -19,8 +20,8 @@ services:
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
     ports:
-      - "5672:5672"
-      - "15672:15672"   # consola web: http://localhost:15672 (guest/guest)
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"   # consola web: http://localhost:15672 (guest/guest)
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s

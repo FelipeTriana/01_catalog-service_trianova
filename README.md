@@ -71,7 +71,8 @@ La regla "un agente publicado conserva al menos un plan publicado" también se r
 con administradores simultáneos: archivar un plan, publicar o restaurar un agente
 bloquean la fila del agente (`SELECT ... FOR UPDATE`) antes de validarla. Si dos
 archivan a la vez los dos últimos planes publicados, uno recibe 200 y el otro 409
-`AGENT_HAS_NO_PUBLISHED_PLAN`.
+`AGENT_HAS_NO_PUBLISHED_PLAN`. Si una escritura espera más de 5 s un recurso retenido por otra,
+la respuesta es 409 `RESOURCE_BUSY`: reintentar.
 
 ## Correr el servicio
 
@@ -79,16 +80,31 @@ archivan a la vez los dos últimos planes publicados, uno recibe 200 y el otro 4
 # Infraestructura local: PostgreSQL 16 y RabbitMQ (consola en http://localhost:15672, guest/guest)
 docker compose up -d
 
-# Arranca en http://localhost:8080; Flyway aplica V1..V4 al iniciar
-./gradlew :applications-app-service:bootRun
+# Arranca en http://localhost:8080; Flyway aplica V1..V4 al iniciar.
+# El perfil local usa las credenciales de docker-compose; solo para tu máquina.
+./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
 
-# Salud
+# Salud. readiness exige la base; liveness no depende de nada externo.
 curl http://localhost:8080/actuator/health
+curl http://localhost:8080/actuator/health/readiness
 ```
 
-Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), `DB_NAME`,
-`DB_USER` y `DB_PASSWORD` (catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672),
-`RABBIT_USER` y `RABBIT_PASSWORD` (guest), `SERVER_PORT` (8080).
+Variables obligatorias fuera del perfil local (sin ellas el arranque falla): `DB_USER`,
+`DB_PASSWORD`, `RABBIT_USER` y `RABBIT_PASSWORD`.
+
+Variables opcionales (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), `DB_NAME`
+(catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672), `SERVER_PORT` (8080).
+
+## Imagen Docker y CI
+
+```bash
+docker build -t catalog-service .
+```
+
+La imagen exige `DB_USER`, `DB_PASSWORD`, `RABBIT_USER`, `RABBIT_PASSWORD` y, fuera de
+`localhost`, `DB_HOST` y `RABBIT_HOST`. GitHub Actions corre los tests y construye la imagen
+en cada push a `develop` o `main` y en los PR a `main`; solo desde `main` la publica en
+`ghcr.io/felipetriana/catalog-service`, etiquetada con el SHA del commit.
 
 ## Comandos
 
@@ -115,3 +131,7 @@ Variables de entorno (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [x] Concurrencia: bloqueo optimista con `@Version` e `If-Match` (sin actualizaciones perdidas).
 - [x] Concurrencia: bloqueo pesimista del agente al validar sus planes publicados (sin *write skew*).
 - [x] Concurrencia: un solo relay activo con advisory lock (sin envíos duplicados entre instancias).
+- [x] Configuración: credenciales obligatorias y puertos de la infraestructura local solo en `127.0.0.1`.
+- [x] Operación: la base forma parte de *readiness*.
+- [x] Operación: tope de 5 s a la espera de locks.
+- [x] Entrega: Dockerfile y CI en GitHub Actions (el despliegue está pendiente).

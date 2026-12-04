@@ -95,6 +95,17 @@ Variables obligatorias fuera del perfil local (sin ellas el arranque falla): `DB
 Variables opcionales (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), `DB_NAME`
 (catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672), `SERVER_PORT` (8080).
 
+## Imagen Docker y CI
+
+```bash
+docker build -t catalog-service .
+```
+
+La imagen exige `DB_USER`, `DB_PASSWORD`, `RABBIT_USER`, `RABBIT_PASSWORD` y, fuera de
+`localhost`, `DB_HOST` y `RABBIT_HOST`. GitHub Actions corre los tests y construye la imagen
+en cada push a `develop` o `main` y en los PR a `main`; solo desde `main` la publica en
+`ghcr.io/felipetriana/catalog-service`, etiquetada con el SHA del commit.
+
 ## Comandos
 
 ```bash
@@ -123,3 +134,4 @@ Variables opcionales (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [x] Configuración: credenciales obligatorias y puertos de la infraestructura local solo en `127.0.0.1`.
 - [x] Operación: la base forma parte de *readiness*.
 - [x] Operación: tope de 5 s a la espera de locks.
+- [x] Entrega: Dockerfile y CI en GitHub Actions (el despliegue está pendiente).

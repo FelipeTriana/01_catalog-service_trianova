@@ -37,6 +37,7 @@
 29. [Credenciales obligatorias: quitar el valor por defecto no basta](#29-credenciales-obligatorias-quitar-el-valor-por-defecto-no-basta)
 30. [Readiness y liveness: "estoy viva" no es "estoy lista"](#30-readiness-y-liveness-estoy-viva-no-es-estoy-lista)
 31. [Tope de espera de locks: `lockWaitTimeout` y `RESOURCE_BUSY`](#31-tope-de-espera-de-locks-lockwaittimeout-y-resource_busy)
+32. [Dockerfile y CI con GitHub Actions](#32-dockerfile-y-ci-con-github-actions)
 
 ---
 
@@ -1399,3 +1400,56 @@ return error.getCause() instanceof R2dbcException cause && "55P03".equals(cause.
   el idioma y la versión del servidor.
 - *¿Qué ocurre sin ningún tope?* Las peticiones atascadas acumulan conexiones hasta agotar
   el pool.
+
+---
+
+## 32. Dockerfile y CI con GitHub Actions
+
+**Problema:** el servicio solo corría con `./gradlew bootRun` en una máquina de desarrollo,
+y los tests solo se ejecutaban si alguien se acordaba.
+
+**Imagen (`Dockerfile`):** dos etapas.
+
+| Etapa | Contiene | Llega a producción |
+|---|---|---|
+| `build` | JDK 21 y el código; genera el jar | No |
+| final | JRE 21 y el jar | Sí |
+
+- La app corre con un usuario sin privilegios (`app`).
+- `application-local.yml` se borra antes de compilar: las claves de desarrollo no viajan.
+- Sin las variables de credenciales, el contenedor no arranca (entrada 29).
+
+**Pipeline (`.github/workflows/ci.yml`):**
+
+```
+push a develop o PR a main:  test (./gradlew check) -> image (construye, no publica)
+push a main:                 test                   -> image (construye y publica en GHCR)
+```
+
+`image` depende de `test` (`needs`): si un test falla, no hay imagen. La imagen se etiqueta
+con el SHA del commit, así se sabe exactamente qué código contiene. `GITHUB_TOKEN` lo crea
+GitHub en cada ejecución; no hay contraseñas guardadas.
+
+**Trampas de venir de Windows:**
+
+- Git había guardado `gradlew` sin permiso de ejecución; en Linux fallaba. Se corrige con
+  `git update-index --chmod=+x gradlew`.
+- La copia local tenía fines de línea CRLF, que rompen un script de shell dentro de Docker.
+  `.gitattributes` fuerza LF para `gradlew`.
+
+**Verde sin haber probado nada.** Las pruebas de integración usan
+`disabledWithoutDocker = true`: si Testcontainers no logra hablar con Docker, se **saltan**
+en lugar de fallar, y el pipeline publicaría una imagen sin haberlas ejecutado. Dos
+medidas: Testcontainers subió de 1.20.3 a 1.21.4 (las versiones viejas no hablan con los
+Docker más nuevos) y un paso del pipeline falla si alguna prueba quedó saltada.
+
+**Preguntas de entrevista:**
+
+- *¿Por qué un build multietapa?* La imagen final no lleva compilador ni código fuente:
+  pesa menos y expone menos.
+- *¿Por qué no correr como root en un contenedor?* Si alguien explota la app, tiene menos
+  permisos.
+- *¿Diferencia entre CI y CD?* CI integra y verifica cada cambio; CD lo entrega o lo
+  despliega. Aquí hay CI y publicación de la imagen; el despliegue aún no.
+- *¿Por qué etiquetar con el SHA y no solo `latest`?* `latest` cambia; el SHA permite saber
+  qué hay desplegado y volver atrás.

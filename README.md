@@ -71,7 +71,8 @@ La regla "un agente publicado conserva al menos un plan publicado" también se r
 con administradores simultáneos: archivar un plan, publicar o restaurar un agente
 bloquean la fila del agente (`SELECT ... FOR UPDATE`) antes de validarla. Si dos
 archivan a la vez los dos últimos planes publicados, uno recibe 200 y el otro 409
-`AGENT_HAS_NO_PUBLISHED_PLAN`.
+`AGENT_HAS_NO_PUBLISHED_PLAN`. Si una escritura espera más de 5 s un recurso retenido por otra,
+la respuesta es 409 `RESOURCE_BUSY`: reintentar.
 
 ## Correr el servicio
 
@@ -121,3 +122,4 @@ Variables opcionales (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [x] Concurrencia: un solo relay activo con advisory lock (sin envíos duplicados entre instancias).
 - [x] Configuración: credenciales obligatorias y puertos de la infraestructura local solo en `127.0.0.1`.
 - [x] Operación: la base forma parte de *readiness*.
+- [x] Operación: tope de 5 s a la espera de locks.

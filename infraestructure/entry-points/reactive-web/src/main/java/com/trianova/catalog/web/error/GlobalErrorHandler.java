@@ -87,7 +87,8 @@ public class GlobalErrorHandler extends ResponseEntityExceptionHandler {
                  AGENT_HAS_NO_PUBLISHED_PLAN,
                  INVALID_STATE_TRANSITION,
                  CANNOT_DELETE_NON_DRAFT,
-                 CONCURRENT_MODIFICATION -> HttpStatus.CONFLICT;
+                 CONCURRENT_MODIFICATION,
+                 RESOURCE_BUSY -> HttpStatus.CONFLICT;
             case INVALID_PRICE -> HttpStatus.UNPROCESSABLE_ENTITY;
         };
     }

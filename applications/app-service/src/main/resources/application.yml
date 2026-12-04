@@ -10,6 +10,9 @@ spring:
     url: r2dbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:catalog}
     username: ${DB_USER}
     password: ${DB_PASSWORD}
+    properties:
+      # Ninguna sentencia espera un lock más de 5 s (bitácora, entrada 31).
+      lockWaitTimeout: PT5S
   flyway:
     # Flyway usa JDBC solo al arrancar; el tráfico normal va por R2DBC.
     url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:catalog}

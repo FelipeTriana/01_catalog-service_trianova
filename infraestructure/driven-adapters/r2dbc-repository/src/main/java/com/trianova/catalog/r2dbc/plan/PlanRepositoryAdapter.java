@@ -8,6 +8,7 @@ import com.trianova.catalog.domain.plan.Feature;
 import com.trianova.catalog.domain.plan.Plan;
 import com.trianova.catalog.domain.plan.Price;
 import com.trianova.catalog.domain.plan.gateway.PlanGateway;
+import com.trianova.catalog.r2dbc.LockTimeouts;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.r2dbc.core.R2dbcEntityTemplate;
 import org.springframework.stereotype.Repository;
@@ -65,12 +66,12 @@ public class PlanRepositoryAdapter implements PlanGateway {
     /** Precios y features caen por ON DELETE CASCADE (V2), sin borrarlos a mano. */
     @Override
     public Mono<Void> deleteById(String id) {
-        return planRepository.deleteById(id);
+        return LockTimeouts.asResourceBusy(planRepository.deleteById(id));
     }
 
     @Override
     public Mono<Void> deleteByAgentId(String agentId) {
-        return planRepository.deleteByAgentId(agentId);
+        return LockTimeouts.asResourceBusy(planRepository.deleteByAgentId(agentId));
     }
 
     /**
@@ -80,10 +81,11 @@ public class PlanRepositoryAdapter implements PlanGateway {
      */
     @Override
     public Mono<Plan> save(Plan plan) {
-        return upsertRoot(dataFrom(plan))
+        Mono<Plan> write = upsertRoot(dataFrom(plan))
                 .flatMap(root -> replacePrices(plan)
                         .then(replaceFeatures(plan))
-                        .thenReturn(plan.toBuilder().version(root.getVersion()).build()))
+                        .thenReturn(plan.toBuilder().version(root.getVersion()).build()));
+        return LockTimeouts.asResourceBusy(write)
                 .onErrorMap(OptimisticLockingFailureException.class,
                         e -> BusinessException.Type.CONCURRENT_MODIFICATION.build());
     }

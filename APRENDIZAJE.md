@@ -36,6 +36,7 @@
 28. [Varias instancias y un solo relay: advisory lock de PostgreSQL](#28-varias-instancias-y-un-solo-relay-advisory-lock-de-postgresql)
 29. [Credenciales obligatorias: quitar el valor por defecto no basta](#29-credenciales-obligatorias-quitar-el-valor-por-defecto-no-basta)
 30. [Readiness y liveness: "estoy viva" no es "estoy lista"](#30-readiness-y-liveness-estoy-viva-no-es-estoy-lista)
+31. [Tope de espera de locks: `lockWaitTimeout` y `RESOURCE_BUSY`](#31-tope-de-espera-de-locks-lockwaittimeout-y-resource_busy)
 
 ---
 
@@ -1350,3 +1351,51 @@ Lo cubre `DatabaseReadinessIT`, que apaga su propio PostgreSQL.
   dependencia que se puede diferir (acá, el broker gracias al outbox) queda fuera.
 - *¿Por qué es peligroso poner la base en liveness?* Una caída de la base provocaría
   reinicios masivos que no la solucionan y empeoran la recuperación.
+
+---
+
+## 31. Tope de espera de locks: `lockWaitTimeout` y `RESOURCE_BUSY`
+
+**Problema:** si una transacción retenía la fila de un agente (entrada 27), cualquier otra
+que pidiera el `FOR UPDATE` esperaba **sin límite**, ocupando una conexión del pool (10 por
+defecto). Con unas pocas atascadas, el servicio entero se quedaba sin conexiones.
+
+**Solución:**
+
+```yaml
+spring:
+  r2dbc:
+    properties:
+      lockWaitTimeout: PT5S   # PostgreSQL: lock_timeout
+```
+
+Pasados 5 s, PostgreSQL cancela la sentencia (`canceling statement due to lock timeout`,
+SQLSTATE `55P03`) y los adaptadores la traducen a `RESOURCE_BUSY` (409, "reintentar").
+
+**La sorpresa:** Spring no la envuelve en `PessimisticLockingFailureException`, como se
+podría suponer, sino en `DataAccessResourceFailureException`, que también representa fallos
+de conexión. Por eso se filtra por el SQLSTATE de la causa: una base caída no debe
+disfrazarse de "recurso ocupado".
+
+```java
+return error.getCause() instanceof R2dbcException cause && "55P03".equals(cause.getSqlState());
+```
+
+**Decisiones:**
+
+- **Un error nuevo y no `CONCURRENT_MODIFICATION`:** "alguien ya lo cambió, recarga" y
+  "alguien lo está usando, reintenta" son situaciones distintas.
+- **El límite vale para toda espera de lock, así que la traducción también.** La primera
+  versión solo traducía el `FOR UPDATE` del agente. Un `PUT` o un archivado del mismo
+  agente hacen un `UPDATE` que espera ese mismo lock y habrían salido como 500, cuando
+  antes esperaban y terminaban bien. Ahora `LockTimeouts` envuelve todas las escrituras
+  de agentes y planes.
+
+**Preguntas de entrevista:**
+
+- *¿Qué diferencia hay entre `lock_timeout` y `statement_timeout`?* El primero limita
+  cuánto se espera un lock; el segundo, cuánto dura la sentencia completa.
+- *¿Por qué mirar el SQLSTATE y no el mensaje?* El código es estable; el texto cambia con
+  el idioma y la versión del servidor.
+- *¿Qué ocurre sin ningún tope?* Las peticiones atascadas acumulan conexiones hasta agotar
+  el pool.

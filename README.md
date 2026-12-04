@@ -83,8 +83,9 @@ docker compose up -d
 # El perfil local usa las credenciales de docker-compose; solo para tu máquina.
 ./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
 
-# Salud
+# Salud. readiness exige la base; liveness no depende de nada externo.
 curl http://localhost:8080/actuator/health
+curl http://localhost:8080/actuator/health/readiness
 ```
 
 Variables obligatorias fuera del perfil local (sin ellas el arranque falla): `DB_USER`,
@@ -119,3 +120,4 @@ Variables opcionales (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), 
 - [x] Concurrencia: bloqueo pesimista del agente al validar sus planes publicados (sin *write skew*).
 - [x] Concurrencia: un solo relay activo con advisory lock (sin envíos duplicados entre instancias).
 - [x] Configuración: credenciales obligatorias y puertos de la infraestructura local solo en `127.0.0.1`.
+- [x] Operación: la base forma parte de *readiness*.

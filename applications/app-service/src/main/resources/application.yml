@@ -40,3 +40,8 @@ management:
     health:
       probes:
         enabled: true
+      group:
+        readiness:
+          # Sin base no se puede atender nada: la instancia deja de estar lista. RabbitMQ
+          # queda fuera a propósito: si cae, los eventos esperan en el outbox.
+          include: readinessState,r2dbc

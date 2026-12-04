@@ -35,6 +35,7 @@
 27. [Invariante entre filas: *write skew* y `SELECT ... FOR UPDATE`](#27-invariante-entre-filas-write-skew-y-select--for-update)
 28. [Varias instancias y un solo relay: advisory lock de PostgreSQL](#28-varias-instancias-y-un-solo-relay-advisory-lock-de-postgresql)
 29. [Credenciales obligatorias: quitar el valor por defecto no basta](#29-credenciales-obligatorias-quitar-el-valor-por-defecto-no-basta)
+30. [Readiness y liveness: "estoy viva" no es "estoy lista"](#30-readiness-y-liveness-estoy-viva-no-es-estoy-lista)
 
 ---
 
@@ -1297,3 +1298,55 @@ al recrear los contenedores (`docker compose up -d`).
   conoce las definiciones de los beans pero todavía no creó ninguno.
 - *¿Dónde deben vivir los secretos en producción?* Fuera del repositorio: variables de
   entorno inyectadas por la plataforma o un gestor de secretos.
+
+---
+
+## 30. Readiness y liveness: "estoy viva" no es "estoy lista"
+
+**Problema:** con la base apagada, `GET /actuator/health/readiness` respondía **200 UP**.
+Una plataforma como Kubernetes seguía mandando tráfico a una instancia que solo podía
+devolver errores. El health general (`/actuator/health`) sí mostraba `DOWN`, pero las
+plataformas preguntan por *readiness*.
+
+Son dos preguntas distintas:
+
+| Sonda | Pregunta | Si falla, la plataforma... |
+|---|---|---|
+| *liveness* | ¿El proceso sigue sano? | **reinicia** la instancia |
+| *readiness* | ¿Puede atender tráfico ahora? | **deja de mandarle** tráfico |
+
+**Solución:** por defecto, el grupo *readiness* solo incluye el estado interno de la
+aplicación. Se le agrega la base:
+
+```yaml
+management:
+  endpoint:
+    health:
+      group:
+        readiness:
+          include: readinessState,r2dbc
+```
+
+```
+Base caída:  readiness -> 503 DOWN  (no le manden tráfico)
+             liveness  -> 200 UP    (no la reinicien)
+```
+
+**Decisiones:**
+
+- **La base no entra en *liveness*.** Reiniciar la app no arregla una base caída; con ella
+  en *liveness*, la plataforma reiniciaría todas las instancias en bucle.
+- **RabbitMQ no entra en *readiness*.** Sin broker la API sigue guardando cambios y los
+  eventos esperan en el outbox (entrada 24). Incluirlo sacaría de servicio algo que
+  funciona.
+
+Lo cubre `DatabaseReadinessIT`, que apaga su propio PostgreSQL.
+
+**Preguntas de entrevista:**
+
+- *¿Diferencia entre liveness y readiness?* La primera decide si reiniciar; la segunda, si
+  enviar tráfico.
+- *¿Qué dependencias van en readiness?* Las que son imprescindibles para atender. Una
+  dependencia que se puede diferir (acá, el broker gracias al outbox) queda fuera.
+- *¿Por qué es peligroso poner la base en liveness?* Una caída de la base provocaría
+  reinicios masivos que no la solucionan y empeoran la recuperación.

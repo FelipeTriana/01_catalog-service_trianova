@@ -27,5 +27,18 @@ services:
       interval: 10s
       retries: 10
 
+  # Servidor de identidad (login y tokens). Solo desarrollo: base en memoria del
+  # contenedor y claves de juguete. El realm se carga desde ./keycloak al crearlo.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.0
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - "127.0.0.1:8180:8080"   # consola web: http://localhost:8180 (admin/admin)
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+
 volumes:
   catalog-pg:

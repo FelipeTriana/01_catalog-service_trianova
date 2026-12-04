@@ -95,6 +95,24 @@ Variables obligatorias fuera del perfil local (sin ellas el arranque falla): `DB
 Variables opcionales (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), `DB_NAME`
 (catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672), `SERVER_PORT` (8080).
 
+## Identidad (Keycloak, solo local)
+
+`docker compose up -d` también levanta Keycloak en http://localhost:8180 (consola:
+`admin`/`admin`) e importa el realm `trianova` desde `keycloak/`. Usuarios de prueba:
+`admin@trianova.test`/`admin` (rol `ADMIN`) y `cliente@trianova.test`/`cliente`.
+
+Pedir un token:
+
+```bash
+curl -d grant_type=password -d client_id=postman -d username=admin@trianova.test -d password=admin \
+  http://localhost:8180/realms/trianova/protocol/openid-connect/token
+```
+
+Ese realm es **solo para local**: claves de juguete y sin protección contra fuerza bruta.
+Nunca se importa en un Keycloak compartido o desplegado.
+
+El servicio **todavía no exige token**.
+
 ## Imagen Docker y CI
 
 ```bash

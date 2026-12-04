@@ -38,6 +38,7 @@
 30. [Readiness y liveness: "estoy viva" no es "estoy lista"](#30-readiness-y-liveness-estoy-viva-no-es-estoy-lista)
 31. [Tope de espera de locks: `lockWaitTimeout` y `RESOURCE_BUSY`](#31-tope-de-espera-de-locks-lockwaittimeout-y-resource_busy)
 32. [Dockerfile y CI con GitHub Actions](#32-dockerfile-y-ci-con-github-actions)
+33. [Keycloak en local: realm, roles y tokens](#33-keycloak-en-local-realm-roles-y-tokens)
 
 ---
 
@@ -1453,3 +1454,43 @@ Docker más nuevos) y un paso del pipeline falla si alguna prueba quedó saltada
   despliega. Aquí hay CI y publicación de la imagen; el despliegue aún no.
 - *¿Por qué etiquetar con el SHA y no solo `latest`?* `latest` cambia; el SHA permite saber
   qué hay desplegado y volver atrás.
+
+---
+
+## 33. Keycloak en local: realm, roles y tokens
+
+**Idea central:** el catálogo **no hace login**. Un servidor de identidad (Keycloak)
+comprueba quién es el usuario y entrega un **token** firmado; los servicios solo lo
+validan y deciden según el rol.
+
+```
+Cliente -> Keycloak: usuario y contraseña -> token (JWT firmado con su clave privada)
+Cliente -> catalog-service: petición + token -> verifica la firma y el rol
+```
+
+| Concepto | Qué es | Aquí |
+|---|---|---|
+| Realm | Espacio aislado de usuarios y aplicaciones | `trianova` |
+| Client | Aplicación que pide tokens | `postman` |
+| Role | Permiso | `ADMIN` |
+| JWT | Token con datos (`claims`) y firma | los roles van en `realm_access.roles` |
+
+La configuración vive en `keycloak/trianova-realm.json` y se importa al crear el
+contenedor (`start-dev --import-realm`). Lo que se cambie en la consola web se pierde al
+recrearlo. Un usuario sin roles recibe un token **sin** el claim `realm_access`.
+
+**Flujo directo solo para pruebas.** El cliente `postman` envía usuario y contraseña a
+Keycloak (*password grant*). En una aplicación real no: el usuario escribe la contraseña
+en la pantalla de Keycloak (*authorization code* con PKCE) y la aplicación nunca la ve.
+Las claves del archivo son de juguete y solo sirven en local.
+
+**Preguntas de entrevista:**
+
+- *¿Autenticación o autorización?* Autenticar es probar quién eres (Keycloak); autorizar es
+  decidir qué puedes hacer (cada servicio).
+- *¿Cómo valida un servicio un JWT sin preguntar a Keycloak en cada petición?* Con la clave
+  pública del emisor (endpoint JWKS): verifica la firma localmente.
+- *¿Por qué los tokens duran poco (aquí, 5 minutos)?* Porque no se pueden revocar
+  fácilmente; si se filtra uno, sirve por poco tiempo.
+- *¿Por qué se desaconseja el password grant?* La aplicación ve la contraseña y no permite
+  login social ni segundo factor de forma normal.

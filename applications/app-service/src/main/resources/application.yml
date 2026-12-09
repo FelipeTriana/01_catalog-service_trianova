@@ -18,6 +18,12 @@ spring:
     url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:catalog}
     user: ${DB_USER}
     password: ${DB_PASSWORD}
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          # Emisor de confianza (realm de Keycloak). Obligatorio: sin él no se arranca.
+          issuer-uri: ${JWT_ISSUER_URI}
   rabbitmq:
     host: ${RABBIT_HOST:localhost}
     port: ${RABBIT_PORT:5672}

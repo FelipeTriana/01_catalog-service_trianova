@@ -20,6 +20,9 @@ public class RequiredCredentialsConfig {
             "spring.r2dbc.username", "spring.r2dbc.password",
             "spring.flyway.user", "spring.flyway.password");
 
+    /** Sin emisor no se puede validar ningún token (entrada 34). */
+    private static final String ISSUER = "spring.security.oauth2.resourceserver.jwt.issuer-uri";
+
     private static final List<String> BROKER = List.of(
             "spring.rabbitmq.username", "spring.rabbitmq.password");
 
@@ -32,6 +35,7 @@ public class RequiredCredentialsConfig {
     static BeanFactoryPostProcessor requireCredentials(Environment environment) {
         return beanFactory -> {
             DATABASE.forEach(environment::getRequiredProperty);
+            environment.getRequiredProperty(ISSUER);
             if (!brokerCredentialsInAddress(environment)) {
                 BROKER.forEach(environment::getRequiredProperty);
             }

@@ -90,7 +90,7 @@ curl http://localhost:8080/actuator/health/readiness
 ```
 
 Variables obligatorias fuera del perfil local (sin ellas el arranque falla): `DB_USER`,
-`DB_PASSWORD`, `RABBIT_USER` y `RABBIT_PASSWORD`.
+`DB_PASSWORD`, `RABBIT_USER`, `RABBIT_PASSWORD` y `JWT_ISSUER_URI` (el realm de Keycloak).
 
 Variables opcionales (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), `DB_NAME`
 (catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672), `SERVER_PORT` (8080).
@@ -111,7 +111,21 @@ curl -d grant_type=password -d client_id=postman -d username=admin@trianova.test
 Ese realm es **solo para local**: claves de juguete y sin protección contra fuerza bruta.
 Nunca se importa en un Keycloak compartido o desplegado.
 
-El servicio **todavía no exige token**.
+## Seguridad
+
+El servicio valida el JWT de Keycloak y autoriza por rol; no hace login.
+
+| Ruta | Acceso |
+|---|---|
+| `GET /api/v1/agents`, detalle y planes | Público |
+| `/api/v1/admin/**` | Rol `ADMIN` |
+| `/actuator/health/**`, `/actuator/info` | Público |
+| Cualquier otra | Token válido |
+
+Sin token válido: 401 `UNAUTHENTICATED`. Sin permiso: 403 `FORBIDDEN`. Todavía no se
+comprueba la audiencia del token.
+
+Usar el token: `curl -H "Authorization: Bearer <token>" http://localhost:8080/api/v1/admin/agents`
 
 ## Imagen Docker y CI
 
@@ -119,7 +133,7 @@ El servicio **todavía no exige token**.
 docker build -t catalog-service .
 ```
 
-La imagen exige `DB_USER`, `DB_PASSWORD`, `RABBIT_USER`, `RABBIT_PASSWORD` y, fuera de
+La imagen exige `DB_USER`, `DB_PASSWORD`, `RABBIT_USER`, `RABBIT_PASSWORD`, `JWT_ISSUER_URI` y, fuera de
 `localhost`, `DB_HOST` y `RABBIT_HOST`. GitHub Actions corre los tests y construye la imagen
 en cada push a `develop` o `main` y en los PR a `main`; solo desde `main` la publica en
 `ghcr.io/felipetriana/catalog-service`, etiquetada con el SHA del commit.
@@ -143,7 +157,7 @@ en cada push a `develop` o `main` y en los PR a `main`; solo desde `main` la pub
 - [x] Capa de dominio: `Agent`, `Plan`, `Price`, `Feature`, `Money` + puertos, con pruebas unitarias.
 - [x] Casos de uso (`AgentUseCase`, `PlanUseCase`).
 - [x] Adaptadores: REST, R2DBC, RabbitMQ (Outbox).
-- [ ] Seguridad (JWT de Keycloak).
+- [x] Seguridad: JWT de Keycloak y rol `ADMIN` para administrar.
 - [x] app-service: arranque, wiring, configuración y docker-compose (prueba de humo HTTP → outbox → RabbitMQ).
 - [x] Transacciones: cada cambio y su evento en el outbox se confirman o se revierten juntos.
 - [x] Concurrencia: bloqueo optimista con `@Version` e `If-Match` (sin actualizaciones perdidas).

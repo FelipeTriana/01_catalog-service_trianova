@@ -43,6 +43,7 @@ class DatabaseReadinessIT {
         registry.add("spring.rabbitmq.username", RABBIT::getAdminUsername);
         registry.add("spring.rabbitmq.password", RABBIT::getAdminPassword);
         registry.add("app.events.relay.enabled", () -> "false");
+        registry.add("spring.security.oauth2.resourceserver.jwt.issuer-uri", () -> "http://localhost/unused");
     }
 
     @Autowired

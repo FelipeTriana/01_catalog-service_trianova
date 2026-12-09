@@ -39,6 +39,7 @@
 31. [Tope de espera de locks: `lockWaitTimeout` y `RESOURCE_BUSY`](#31-tope-de-espera-de-locks-lockwaittimeout-y-resource_busy)
 32. [Dockerfile y CI con GitHub Actions](#32-dockerfile-y-ci-con-github-actions)
 33. [Keycloak en local: realm, roles y tokens](#33-keycloak-en-local-realm-roles-y-tokens)
+34. [El servicio como *resource server*: validar y autorizar](#34-el-servicio-como-resource-server-validar-y-autorizar)
 
 ---
 
@@ -1494,3 +1495,43 @@ Las claves del archivo son de juguete y solo sirven en local.
   fácilmente; si se filtra uno, sirve por poco tiempo.
 - *¿Por qué se desaconseja el password grant?* La aplicación ve la contraseña y no permite
   login social ni segundo factor de forma normal.
+
+---
+
+## 34. El servicio como *resource server*: validar y autorizar
+
+**Antes:** cualquiera podía crear, publicar o borrar con `/api/v1/admin/**`.
+
+**Ahora:** el servicio valida el JWT que emite Keycloak (entrada 33) y decide por rol.
+
+```
+Petición + token -> ¿firma válida, emisor correcto, no expirado?  no -> 401
+                 -> ¿la ruta exige un rol que el token no tiene?  sí -> 403
+                 -> controlador
+```
+
+- **No pregunta a Keycloak en cada petición:** descarga la clave pública del emisor
+  (`issuer-uri`) y verifica la firma localmente. Por eso arranca aunque Keycloak esté
+  apagado; lo necesita al validar el primer token.
+- **Roles de Keycloak:** vienen en `realm_access.roles` y hay que convertirlos en
+  autoridades `ROLE_*`; sin ese conversor, `hasRole("ADMIN")` nunca se cumple.
+- **CSRF desactivado:** protege sesiones basadas en cookies; aquí no hay cookies.
+- **401 frente a 403:** 401 es "no sé quién eres"; 403, "sé quién eres y no puedes".
+- **Errores:** mismo formato RFC 7807 con `code` (`UNAUTHENTICATED`, `FORBIDDEN`).
+
+**Pruebas sin Keycloak:** las de integración reemplazan el `ReactiveJwtDecoder` con dos
+tokens fijos (`TestTokens`); las de controladores usan `mockJwt()`. Las reglas se prueban
+en `SecurityRulesIT`.
+
+**Pendiente:** no se comprueba la audiencia (`aud`): cualquier token del realm es válido
+como identidad. Para administrar sigue haciendo falta el rol.
+
+**Preguntas de entrevista:**
+
+- *¿Qué es un resource server?* Un servicio que protege recursos validando tokens que
+  emitió otro.
+- *¿Qué es JWKS?* El endpoint donde el emisor publica sus claves públicas.
+- *¿Por qué validar en cada servicio si ya hay un gateway?* *Zero trust*: la red interna
+  no se considera segura y el servicio necesita el rol para decidir.
+- *¿Por qué no se puede revocar un JWT fácilmente?* Se valida sin consultar al emisor; por
+  eso duran poco.

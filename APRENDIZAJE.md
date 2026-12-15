@@ -1571,6 +1571,12 @@ Si el relay se colgaba, nadie la refrescaba y quedaba congelada: justo lo contra
 que se buscaba. Ahora se guarda el **instante** del evento más viejo y la edad se calcula
 cuando Prometheus la lee. Calcular una resta no bloquea, así que puede hacerse ahí.
 
+**Y el segundo, de la revisión de 4 lentes:** el refresco seguía dependiendo del relay. Si el
+último refresco vio la cola vacía y el relay se colgaba en la vuelta siguiente, nadie
+volvía a consultar: pendientes en 0 y "todo sano". Ahora las métricas tienen su **propio
+temporizador**, con un tiempo límite por consulta. Lección: lo que vigila a un componente
+no puede depender de que ese componente funcione.
+
 **Puerto de administración:** el actuator se movió al 8090, que no se expone a internet.
 Prometheus no sabe pedir tokens a Keycloak, y así las métricas no quedan públicas en el
 8080. Dos detalles:

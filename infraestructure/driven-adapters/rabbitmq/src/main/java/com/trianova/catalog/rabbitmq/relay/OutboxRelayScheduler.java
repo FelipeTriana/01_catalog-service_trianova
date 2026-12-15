@@ -53,11 +53,6 @@ public class OutboxRelayScheduler implements SmartLifecycle {
                     LOG.warn("Outbox relay failed; pending events will be retried", error);
                     return Mono.empty();
                 })
-                // Las métricas se refrescan en cada vuelta; si la consulta falla, se reintenta en la siguiente.
-                .then(Mono.defer(metrics::refresh).onErrorResume(error -> {
-                    LOG.debug("Could not refresh outbox metrics", error);
-                    return Mono.empty();
-                }))
                 .then(Mono.delay(interval))
                 .repeat()
                 .subscribe();

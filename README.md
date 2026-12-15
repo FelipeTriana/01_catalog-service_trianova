@@ -144,9 +144,9 @@ no se expone a internet, así Prometheus las lee sin token.
 `docker compose up -d` levanta además Prometheus (http://localhost:9090) y Grafana
 (http://localhost:3000, `admin`/`admin`) con el panel *Catalog Service* ya armado.
 Prometheus lee la app en `host.docker.internal:8090`, así que la app corre en tu máquina
-(`bootRun`) y no dentro de Docker. Las métricas del outbox se refrescan con cada vuelta
-del relay; con el relay apagado quedan en 0. La edad se calcula al leerla, así que un
-relay colgado la hace subir sin parar.
+(`bootRun`) y no dentro de Docker. Las métricas del outbox se refrescan con su propio
+temporizador (`app.events.metrics.refresh-interval`, 15 s), independiente del relay: un relay
+colgado o apagado no las congela, y la edad del más viejo sube sin parar.
 
 Si en http://localhost:9090/targets la app aparece **DOWN**, permite Java en el firewall de
 Windows para redes privadas: Prometheus la alcanza desde Docker, no desde `localhost`.

@@ -3,8 +3,14 @@ package com.trianova.catalog.rabbitmq.outbox;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
+import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.time.Clock;
@@ -18,27 +24,39 @@ import java.util.concurrent.atomic.AtomicReference;
  * pendiente más viejo: si el relay se detiene, sube sin parar aunque no haya errores.
  *
  * Prometheus lee los gauges de forma síncrona, y consultar la base en ese momento
- * bloquearía un hilo reactivo. Por eso el relay refresca en memoria, en cada vuelta, la
- * cantidad y el instante de creación del más viejo. La edad se calcula al leerla: si el
- * relay se cuelga y deja de refrescar, sigue subiendo en lugar de quedar congelada.
+ * bloquearía un hilo reactivo. Por eso un temporizador propio refresca en memoria la
+ * cantidad y el instante de creación del más viejo, y la edad se calcula al leerla.
+ *
+ * El temporizador es independiente del relay a propósito: un relay colgado, apagado o
+ * que nunca terminó su primera vuelta no puede congelar las métricas que deben delatarlo.
  */
 @Component
-public class OutboxMetrics {
+public class OutboxMetrics implements SmartLifecycle {
+
+    private static final Logger LOG = LoggerFactory.getLogger(OutboxMetrics.class);
 
     private final OutboxRepository outbox;
     private final Clock clock;
+    private final Duration refreshInterval;
     private final AtomicLong pending = new AtomicLong();
     private final AtomicReference<Instant> oldest = new AtomicReference<>();
     private final Counter relayFailures;
+    private volatile Disposable timer;
 
     @Autowired
-    public OutboxMetrics(OutboxRepository outbox, MeterRegistry registry) {
-        this(outbox, registry, Clock.systemUTC());
+    public OutboxMetrics(OutboxRepository outbox, MeterRegistry registry,
+                         @Value("${app.events.metrics.refresh-interval:15s}") Duration refreshInterval) {
+        this(outbox, registry, Clock.systemUTC(), refreshInterval);
     }
 
     public OutboxMetrics(OutboxRepository outbox, MeterRegistry registry, Clock clock) {
+        this(outbox, registry, clock, Duration.ofSeconds(15));
+    }
+
+    public OutboxMetrics(OutboxRepository outbox, MeterRegistry registry, Clock clock, Duration refreshInterval) {
         this.outbox = outbox;
         this.clock = clock;
+        this.refreshInterval = refreshInterval;
         Gauge.builder("outbox.pending", pending, AtomicLong::get)
                 .description("Events stored in the outbox and not yet sent to the broker")
                 .register(registry);
@@ -58,6 +76,37 @@ public class OutboxMetrics {
                     oldest.set(stats.oldest());
                 })
                 .then();
+    }
+
+    /**
+     * Refresca enseguida y después cada refreshInterval. Una consulta que tarda más que el
+     * intervalo se corta (timeout) y una que falla se registra; la siguiente vuelta reintenta.
+     */
+    @Override
+    public void start() {
+        timer = Flux.interval(Duration.ZERO, refreshInterval)
+                .onBackpressureDrop()
+                .concatMap(tick -> refresh()
+                        .timeout(refreshInterval)
+                        .onErrorResume(error -> {
+                            LOG.warn("Could not refresh outbox metrics; they may be stale", error);
+                            return Mono.empty();
+                        }))
+                .subscribe();
+    }
+
+    @Override
+    public void stop() {
+        Disposable current = timer;
+        if (current != null) {
+            current.dispose();
+        }
+        timer = null;
+    }
+
+    @Override
+    public boolean isRunning() {
+        return timer != null && !timer.isDisposed();
     }
 
     public void relayFailed() {

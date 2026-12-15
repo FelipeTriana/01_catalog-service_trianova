@@ -239,7 +239,7 @@ class OutboxIT {
         publisher.publish(planChanged("e-old", now.minusSeconds(120), PlanChanged.ChangeType.CREATED)).block();
         publisher.publish(planChanged("e-new", now.minusSeconds(5), PlanChanged.ChangeType.UPDATED)).block();
         MeterRegistry registry = new SimpleMeterRegistry();
-        OutboxMetrics metrics = new OutboxMetrics(outbox, registry);
+        OutboxMetrics metrics = new OutboxMetrics(outbox, registry, Clock.systemUTC());
 
         metrics.refresh().block();
 
@@ -271,6 +271,29 @@ class OutboxIT {
         clock.advance(Duration.ofMinutes(10));
 
         assertEquals(before + 600, registry.get("outbox.oldest.pending.age").gauge().value(), 1.0);
+    }
+
+    /**
+     * Un relay colgado o apagado no refresca nada. Las métricas tienen su propio
+     * temporizador: con la cola vacía al arrancar, un evento que nadie envía tiene que
+     * aparecer igual en outbox_pending.
+     */
+    @Test
+    void metricsRefreshOnTheirOwnEvenIfTheRelayNeverRuns() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        OutboxMetrics metrics = new OutboxMetrics(outbox, registry, Clock.systemUTC(), Duration.ofMillis(200));
+        metrics.start();
+        try {
+            publisher.publish(planChanged("e-unsent", Instant.now(), PlanChanged.ChangeType.CREATED)).block();
+            long deadline = System.currentTimeMillis() + 5_000;
+            while (registry.get("outbox.pending").gauge().value() < 1 && System.currentTimeMillis() < deadline) {
+                sleep(100);
+            }
+
+            assertEquals(1.0, registry.get("outbox.pending").gauge().value());
+        } finally {
+            metrics.stop();
+        }
     }
 
     /** Reloj de prueba que solo avanza cuando se le pide. */

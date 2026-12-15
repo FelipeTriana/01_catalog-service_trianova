@@ -299,7 +299,7 @@ static void r2dbcProps(DynamicPropertyRegistry registry) {
 1. @Container (static)    → Docker levanta postgres:16-alpine
 2. @DynamicPropertySource → Spring apunta a ese contenedor
 3. @BeforeAll migrate()   → Flyway crea las tablas
-4. @Test x4               → corren las pruebas
+4. @Test (cada uno)       → corren las pruebas
 5. (fin de la clase)      → Testcontainers destruye el contenedor
 ```
 
@@ -349,7 +349,7 @@ static void migrate() {
 
 **En la aplicación** nadie llama a Flyway a mano: Spring Boot lo ejecuta al arrancar el
 `app-service`, sobre JDBC (`spring.flyway.url`), porque Flyway no funciona con R2DBC.
-Aplica V1 y V2 (módulo r2dbc-repository) y V3 (módulo rabbitmq), que comparten la
+Aplica V1, V2 y V4 (módulo r2dbc-repository) y V3 (módulo rabbitmq), que comparten la
 carpeta `classpath:db/migration`. El tráfico normal sigue por R2DBC.
 
 ---
@@ -370,12 +370,18 @@ multi-tabla y necesita orquestación propia.
 
 ```java
 public Mono<Plan> save(Plan plan) {
-    return upsertRoot(dataFrom(plan))   // 1. raíz
-            .then(replacePrices(plan))  // 2. borrar e insertar precios
-            .then(replaceFeatures(plan))// 3. borrar e insertar features
-            .thenReturn(plan);
+    Mono<Plan> write = upsertRoot(dataFrom(plan))              // 1. raíz
+            .flatMap(root -> replacePrices(plan)               // 2. borrar e insertar precios
+                    .then(replaceFeatures(plan))               // 3. borrar e insertar features
+                    .thenReturn(plan.toBuilder().version(root.getVersion()).build()));
+    return LockTimeouts.asResourceBusy(write)
+            .onErrorMap(OptimisticLockingFailureException.class,
+                    e -> BusinessException.Type.CONCURRENT_MODIFICATION.build());
 }
 ```
+
+Devuelve el plan con la versión nueva que asignó la base (entrada 26) y traduce los
+errores de bloqueo a errores de dominio (entradas 26 y 31).
 
 **¿Por qué "borrar e insertar" y no actualizar fila por fila?** Porque `Price` y
 `Feature` son **value objects sin identidad propia** en el dominio. No nos importa
@@ -591,7 +597,8 @@ JSON / DTO (PriceRequest)  ──PlanDtoMapper──▶  Price (dominio)  ──
   `@NotNull`). Si fallan, el caso de uso **ni se llama**.
 - El monto viaja como **texto** en las respuestas (`"59900.00"`) para que ningún
   cliente lo lea como `double` y pierda precisión.
-- `formatAmount` usa los decimales de la moneda **sin redondear nunca**: la base
+- El formato lo define el dominio (`Money.toPlainAmount`), el mismo que viaja en los
+  eventos; `formatAmount` solo lo usa. Respeta los decimales de la moneda **sin redondear nunca**: la base
   devuelve `59900.0000` y sale `"59900.00"`; `0.0050` sale `"0.005"`, no `"0.01"`.
 
 ---
@@ -783,8 +790,10 @@ public <T> Mono<T> inTransaction(Mono<T> work) {
 - **La transacción envuelve el caso de uso completo**, no solo el `save`. Quien sabe
   que "cambio + evento" es una unidad es el caso de uso. `PlanRepositoryAdapter.save`
   no abre su propia transacción: se une a la del caso de uso.
-- **Solo donde hay más de una escritura:** todas las operaciones de `PlanUseCase`
-  (guardan y emiten) y `deleteAgent`. Un `save` único sin evento ya es atómico.
+- **Solo donde hace falta:** todas las operaciones de escritura de `PlanUseCase`
+  (guardan y emiten) y `deleteAgent`. Además, `publishAgent` y `restoreAgent` corren en
+  una transacción para sostener el bloqueo del agente (entrada 27). Un `save` único sin
+  evento ni bloqueo ya es atómico.
 - **RabbitMQ queda fuera.** Un rollback de PostgreSQL no puede "desenviar" un
   mensaje. Por eso el caso de uso solo escribe en el outbox, que está en la misma
   base, y el relay envía después (entrada 24).
@@ -1017,11 +1026,15 @@ Mono<Agent> findByIdForUpdate(String id);
 Mono<AgentData> findByIdForUpdate(String id);
 
 // PlanUseCase.archivePlan, dentro de inTransaction
-agentGateway.findByIdForUpdate(plan.getAgentId())
-        .filter(Agent::isPublished)
-        .flatMap(agent -> planGateway.findPublishedByAgentId(agent.getId())
-                .any(other -> !other.getId().equals(plan.getId())))
-        .defaultIfEmpty(true);
+findExisting(id)
+        .map(Plan::archive)                                    // valida el estado sin bloquear
+        .flatMap(seen -> agentGateway.findByIdForUpdate(seen.getAgentId())
+                .map(Agent::isPublished)
+                .defaultIfEmpty(false))
+        .flatMap(agentPublished -> findExisting(id)            // vuelve a leer el plan con el bloqueo tomado
+                .flatMap(plan -> keepsAPublishedPlanWithout(plan, agentPublished)
+                        .flatMap(keeps -> keeps ? saveAndEmit(plan.archive(), ARCHIVED)
+                                                : error(AGENT_HAS_NO_PUBLISHED_PLAN))));
 
 // AgentUseCase.publishAgent y restoreAgent: ahora en transacción y con el mismo bloqueo
 transactions.inTransaction(agentGateway.findByIdForUpdate(id)
@@ -1113,7 +1126,8 @@ Relay B: lee e1 pendiente -> lo envía otra vez
 RabbitMQ: dos mensajes con el mismo messageId; en outbox, una sola fila
 ```
 
-**Cómo se reproduce:** a mano, con dos instancias (puertos 8080 y 8081), un trigger que
+**Cómo se reproduce:** a mano, con dos instancias (API en 8080 y 8081; administración en
+8090 y 8091, con `SERVER_PORT` y `MANAGEMENT_PORT`), un trigger que
 demora 5 s el `UPDATE` de `outbox` y una cola de prueba enlazada a `trianova.events` con
 `#`. En automático, en `OutboxIT.twoRelaysRunningAtOnceSendEachEventOnlyOnce`: dos
 `OutboxRelay` sobre la misma base, el segundo 300 ms después, y se verifica que llegue
@@ -1158,7 +1172,7 @@ public Mono<Long> publishPending() {
     return Mono.defer(() -> {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         return outbox.tryAcquireRelayLock()
-                .flatMap(acquired -> acquired ? sendBatch(failure) : Mono.just(0L))
+                .flatMap(acquired -> Boolean.TRUE.equals(acquired) ? sendBatch(failure) : Mono.just(0L))
                 .as(transactions::transactional)
                 .flatMap(sent -> failure.get() == null ? Mono.just(sent) : Mono.error(failure.get()));
     });
@@ -1261,9 +1275,18 @@ sin definir.
 ```java
 @Bean
 static BeanFactoryPostProcessor requireCredentials(Environment environment) {
-    return beanFactory -> REQUIRED.forEach(environment::getRequiredProperty);
+    return beanFactory -> {
+        DATABASE.forEach(environment::getRequiredProperty);
+        environment.getRequiredProperty(ISSUER);
+        if (!brokerCredentialsInAddress(environment)) {
+            BROKER.forEach(environment::getRequiredProperty);
+        }
+    };
 }
 ```
+
+**También se exige el emisor de tokens** (`issuer-uri`, entrada 34): sin él no se puede
+validar ningún JWT.
 
 El arranque falla con `Could not resolve placeholder 'DB_USER' in value "${DB_USER}"`.
 
@@ -1278,8 +1301,8 @@ El arranque falla con `Could not resolve placeholder 'DB_USER' in value "${DB_US
 - **El test quita las variables del sistema operativo.** `ApplicationContextRunner` lee el
   entorno real: con `DB_USER` definido en la máquina o en CI, el resultado cambiaría.
 
-**Desarrollo local:** las credenciales de `docker-compose` viven en
-`application-local.yml` y hay que pedirlas a propósito:
+**Desarrollo local:** las credenciales de `docker-compose` y el emisor de Keycloak local
+(puerto 8180) viven en `application-local.yml`, y hay que pedirlas a propósito:
 
 ```bash
 ./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
@@ -1564,7 +1587,8 @@ catalog-service ──/actuator/prometheus──▶ Prometheus ──▶ Grafana
 
 **Gauge en una app reactiva:** Prometheus lee un *gauge* de forma síncrona. Consultar la
 base en ese momento bloquearía un hilo del event loop. Por eso el valor vive en memoria
-(`AtomicLong`) y el relay lo refresca en cada vuelta con un `COUNT` y un `MIN(created_at)`.
+(`AtomicLong`) y un temporizador propio de `OutboxMetrics` lo refresca cada 15 s con un
+`COUNT` y un `MIN(created_at)`, sin depender del relay.
 
 **El error que encontró la revisión:** la primera versión guardaba la **edad** ya calculada.
 Si el relay se colgaba, nadie la refrescaba y quedaba congelada: justo lo contrario de lo

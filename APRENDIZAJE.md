@@ -40,6 +40,7 @@
 32. [Dockerfile y CI con GitHub Actions](#32-dockerfile-y-ci-con-github-actions)
 33. [Keycloak en local: realm, roles y tokens](#33-keycloak-en-local-realm-roles-y-tokens)
 34. [El servicio como *resource server*: validar y autorizar](#34-el-servicio-como-resource-server-validar-y-autorizar)
+35. [Métricas con Micrometer, Prometheus y Grafana](#35-métricas-con-micrometer-prometheus-y-grafana)
 
 ---
 
@@ -1535,3 +1536,60 @@ como identidad. Para administrar sigue haciendo falta el rol.
   no se considera segura y el servicio necesita el rol para decidir.
 - *¿Por qué no se puede revocar un JWT fácilmente?* Se valida sin consultar al emisor; por
   eso duran poco.
+
+---
+
+## 35. Métricas con Micrometer, Prometheus y Grafana
+
+**Problema:** el cuelgue del relay de la entrada 28 no dejaba ningún error en el log. Sin
+números, nadie se habría enterado hasta que un cliente reclamara.
+
+```
+catalog-service ──/actuator/prometheus──▶ Prometheus ──▶ Grafana
+   Micrometer           (puerto 8090)        guarda        gráficas
+```
+
+| Pieza | Rol |
+|---|---|
+| Micrometer | Mide dentro de la app; Spring Boot ya registra peticiones, memoria, conexiones |
+| Prometheus | Pide las métricas cada 15 s (*pull*) y guarda la serie temporal |
+| Grafana | Consulta Prometheus y dibuja |
+
+**Métricas propias del outbox:**
+
+- `outbox_pending`: eventos sin enviar.
+- `outbox_oldest_pending_age_seconds`: la clave. Un relay detenido no produce errores, pero
+  esta edad sube sin parar. Es la métrica que habría delatado el bug.
+- `outbox_relay_failures_total`: vueltas del relay que fallaron.
+
+**Gauge en una app reactiva:** Prometheus lee un *gauge* de forma síncrona. Consultar la
+base en ese momento bloquearía un hilo del event loop. Por eso el valor vive en memoria
+(`AtomicLong`) y el relay lo refresca en cada vuelta con un `COUNT` y un `MIN(created_at)`.
+
+**El error que encontró la revisión:** la primera versión guardaba la **edad** ya calculada.
+Si el relay se colgaba, nadie la refrescaba y quedaba congelada: justo lo contrario de lo
+que se buscaba. Ahora se guarda el **instante** del evento más viejo y la edad se calcula
+cuando Prometheus la lee. Calcular una resta no bloquea, así que puede hacerse ahí.
+
+**Puerto de administración:** el actuator se movió al 8090, que no se expone a internet.
+Prometheus no sabe pedir tokens a Keycloak, y así las métricas no quedan públicas en el
+8080. Dos detalles:
+
+- En WebFlux, las reglas de seguridad **también** se aplican en ese puerto: hubo que dejar
+  pasar `/actuator/prometheus` de forma explícita.
+- Si alguien configurara los dos puertos iguales, las métricas quedarían públicas en la API.
+  `ManagementPortGuard` detiene el arranque en ese caso.
+
+**Trampa de las pruebas:** Spring Boot desactiva la exportación de métricas en las pruebas;
+`MetricsIT` la activa con `@AutoConfigureObservability`.
+
+**Preguntas de entrevista:**
+
+- *¿Pull o push?* Prometheus tira (*pull*) de cada servicio; si un servicio deja de
+  responder, eso mismo ya es una señal.
+- *¿Counter o gauge?* Un contador solo sube (fallos totales); un gauge sube y baja
+  (pendientes ahora).
+- *¿Por qué medir la edad y no solo la cantidad?* Con poco tráfico, pocos pendientes pueden
+  esconder un relay detenido; la edad no.
+- *¿Por qué no publicar las métricas en el puerto público?* Revelan rutas, volumen y
+  detalles internos útiles para un atacante.

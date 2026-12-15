@@ -9,3 +9,4 @@
 # Solo desarrollo local
 keycloak
 docker-compose.yml
+observability

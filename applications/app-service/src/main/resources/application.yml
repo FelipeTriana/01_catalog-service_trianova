@@ -41,10 +41,14 @@ app:
       batch-size: 100
 
 management:
+  # El actuator vive en un puerto propio que no se expone a internet: así Prometheus
+  # lee las métricas sin token y el puerto de la API no las ofrece (bitácora, entrada 35).
+  server:
+    port: ${MANAGEMENT_PORT:8090}
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
   endpoint:
     health:
       probes:

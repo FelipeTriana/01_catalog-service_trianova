@@ -49,6 +49,18 @@ public class OutboxRepository {
                 .one();
     }
 
+    /** Cuántos eventos esperan y cuándo se creó el más viejo (null si no hay ninguno). */
+    public Mono<PendingStats> pendingStats() {
+        return db.sql("SELECT COUNT(*) AS pending, MIN(created_at) AS oldest FROM outbox WHERE published_at IS NULL")
+                .map((row, meta) -> new PendingStats(
+                        row.get("pending", Long.class),
+                        row.get("oldest", Instant.class)))
+                .one();
+    }
+
+    public record PendingStats(long count, Instant oldest) {
+    }
+
     /** Las más antiguas primero: el orden de envío respeta el orden en que ocurrieron. */
     public Flux<OutboxMessage> findPending(int limit) {
         return db.sql("""

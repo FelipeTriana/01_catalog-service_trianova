@@ -32,6 +32,8 @@ dependencies {
 
     implementation 'org.springframework.boot:spring-boot-starter-webflux'
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    // Publica las métricas en formato Prometheus en /actuator/prometheus.
+    runtimeOnly    'io.micrometer:micrometer-registry-prometheus'
 
     // Flyway migra al arrancar sobre JDBC (R2DBC no sirve para DDL de Flyway).
     // Toma V1 y V2 de r2dbc-repository y V3 de rabbitmq: todas en classpath:db/migration.

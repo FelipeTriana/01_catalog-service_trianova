@@ -50,7 +50,9 @@ public class SecurityConfig {
                 .authorizeExchange(rules -> rules
                         .pathMatchers(HttpMethod.GET,
                                 "/api/v1/agents", "/api/v1/agents/*", "/api/v1/agents/*/plans").permitAll()
-                        .pathMatchers("/actuator/health/**", "/actuator/info").permitAll()
+                        // El actuator solo existe en el puerto de administración, que no se expone a
+                        // internet (ManagementPortGuard impide que coincida con el de la API).
+                        .pathMatchers("/actuator/health/**", "/actuator/info", "/actuator/prometheus").permitAll()
                         .pathMatchers("/api/v1/admin/**").hasRole("ADMIN")
                         .anyExchange().authenticated())
                 .exceptionHandling(errors -> errors

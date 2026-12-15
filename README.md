@@ -85,15 +85,17 @@ docker compose up -d
 ./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
 
 # Salud. readiness exige la base; liveness no depende de nada externo.
-curl http://localhost:8080/actuator/health
-curl http://localhost:8080/actuator/health/readiness
+# El actuator vive en el puerto de administración (8090), no en el de la API.
+curl http://localhost:8090/actuator/health
+curl http://localhost:8090/actuator/health/readiness
 ```
 
 Variables obligatorias fuera del perfil local (sin ellas el arranque falla): `DB_USER`,
 `DB_PASSWORD`, `RABBIT_USER`, `RABBIT_PASSWORD` y `JWT_ISSUER_URI` (el realm de Keycloak).
 
 Variables opcionales (con su default): `DB_HOST` (localhost), `DB_PORT` (5432), `DB_NAME`
-(catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672), `SERVER_PORT` (8080).
+(catalog), `RABBIT_HOST` (localhost), `RABBIT_PORT` (5672), `SERVER_PORT` (8080) y
+`MANAGEMENT_PORT` (8090; debe ser distinto de `SERVER_PORT`, o el servicio no arranca).
 
 ## Identidad (Keycloak, solo local)
 
@@ -119,13 +121,38 @@ El servicio valida el JWT de Keycloak y autoriza por rol; no hace login.
 |---|---|
 | `GET /api/v1/agents`, detalle y planes | Público |
 | `/api/v1/admin/**` | Rol `ADMIN` |
-| `/actuator/health/**`, `/actuator/info` | Público |
+| `/actuator/health/**`, `/actuator/info`, `/actuator/prometheus` | Público, solo en el puerto 8090 |
 | Cualquier otra | Token válido |
 
 Sin token válido: 401 `UNAUTHENTICATED`. Sin permiso: 403 `FORBIDDEN`. Todavía no se
 comprueba la audiencia del token.
 
 Usar el token: `curl -H "Authorization: Bearer <token>" http://localhost:8080/api/v1/admin/agents`
+
+## Métricas (Prometheus y Grafana)
+
+El servicio publica sus métricas en http://localhost:8090/actuator/prometheus. Ese puerto
+no se expone a internet, así Prometheus las lee sin token.
+
+| Métrica | Qué indica |
+|---|---|
+| `outbox_pending` | Eventos guardados que todavía no salieron a RabbitMQ |
+| `outbox_oldest_pending_age_seconds` | Cuánto lleva esperando el más viejo: si sube sin parar, el relay está detenido |
+| `outbox_relay_failures_total` | Vueltas del relay que terminaron con error |
+| `http_server_requests_seconds_*` | Peticiones por ruta, código de respuesta y tiempo |
+
+`docker compose up -d` levanta además Prometheus (http://localhost:9090) y Grafana
+(http://localhost:3000, `admin`/`admin`) con el panel *Catalog Service* ya armado.
+Prometheus lee la app en `host.docker.internal:8090`, así que la app corre en tu máquina
+(`bootRun`) y no dentro de Docker. Las métricas del outbox se refrescan con cada vuelta
+del relay; con el relay apagado quedan en 0. La edad se calcula al leerla, así que un
+relay colgado la hace subir sin parar.
+
+Si en http://localhost:9090/targets la app aparece **DOWN**, permite Java en el firewall de
+Windows para redes privadas: Prometheus la alcanza desde Docker, no desde `localhost`.
+
+El puerto 8090 escucha en todas las interfaces: en un despliegue **no debe publicarse**
+hacia internet; solo Prometheus, dentro de la red interna, tiene que alcanzarlo.
 
 ## Imagen Docker y CI
 
@@ -167,3 +194,4 @@ en cada push a `develop` o `main` y en los PR a `main`; solo desde `main` la pub
 - [x] Operación: la base forma parte de *readiness*.
 - [x] Operación: tope de 5 s a la espera de locks.
 - [x] Entrega: Dockerfile y CI en GitHub Actions (el despliegue está pendiente).
+- [x] Operación: métricas en Prometheus y panel en Grafana (el outbox incluido).

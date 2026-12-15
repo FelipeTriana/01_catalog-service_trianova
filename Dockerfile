@@ -11,5 +11,5 @@ FROM eclipse-temurin:21-jre
 RUN useradd --system app
 USER app
 COPY --from=build /src/applications/app-service/build/libs/*.jar /app/app.jar
-EXPOSE 8080
+EXPOSE 8080 8090
 ENTRYPOINT ["java", "-jar", "/app/app.jar"]

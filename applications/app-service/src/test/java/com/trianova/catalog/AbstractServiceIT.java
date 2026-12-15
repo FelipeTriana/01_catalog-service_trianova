@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -55,6 +56,14 @@ abstract class AbstractServiceIT {
 
     @Autowired
     protected WebTestClient client;
+
+    @LocalManagementPort
+    protected int managementPort;
+
+    /** El actuator (health, métricas) vive en el puerto de administración, sin token. */
+    protected WebTestClient management() {
+        return WebTestClient.bindToServer().baseUrl("http://localhost:" + managementPort).build();
+    }
 
     /** Las pruebas administran el catálogo, así que envían un token de ADMIN por defecto. */
     @BeforeEach

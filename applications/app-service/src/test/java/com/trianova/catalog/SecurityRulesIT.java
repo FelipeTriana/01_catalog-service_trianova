@@ -23,9 +23,9 @@ class SecurityRulesIT extends AbstractServiceIT {
         anonymous().get().uri("/api/v1/agents").exchange().expectStatus().isOk();
         anonymous().get().uri("/api/v1/agents/does-not-exist").exchange().expectStatus().isNotFound();
         anonymous().get().uri("/api/v1/agents/does-not-exist/plans").exchange().expectStatus().isNotFound();
-        anonymous().get().uri("/actuator/health").exchange().expectStatus().isOk();
-        anonymous().get().uri("/actuator/health/readiness").exchange().expectStatus().isOk();
-        anonymous().get().uri("/actuator/info").exchange().expectStatus().isOk();
+        management().get().uri("/actuator/health").exchange().expectStatus().isOk();
+        management().get().uri("/actuator/health/readiness").exchange().expectStatus().isOk();
+        management().get().uri("/actuator/info").exchange().expectStatus().isOk();
     }
 
     @Test

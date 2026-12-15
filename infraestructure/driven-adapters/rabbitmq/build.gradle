@@ -25,6 +25,9 @@ dependencies {
     // Serialización del contrato JSON de los eventos.
     implementation 'com.fasterxml.jackson.core:jackson-databind'
 
+    // Métricas propias del outbox (Spring Boot las publica en /actuator/prometheus).
+    implementation 'io.micrometer:micrometer-core'
+
     // Pruebas de integración contra PostgreSQL y RabbitMQ reales (Testcontainers).
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation 'org.testcontainers:junit-jupiter'

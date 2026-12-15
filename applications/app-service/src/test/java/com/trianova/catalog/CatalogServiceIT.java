@@ -37,7 +37,7 @@ class CatalogServiceIT extends AbstractServiceIT {
 
     @Test
     void healthIsUp() {
-        client.get().uri("/actuator/health").exchange()
+        management().get().uri("/actuator/health").exchange()
                 .expectStatus().isOk()
                 .expectBody().jsonPath("$.status").isEqualTo("UP");
     }

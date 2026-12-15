@@ -6,3 +6,7 @@
 **/out
 .idea
 .vscode
+# Solo desarrollo local
+keycloak
+docker-compose.yml
+observability

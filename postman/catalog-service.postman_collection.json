@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Trianova - Catalog Service",
-    "description": "Colección para probar catalog-service en local.\n\n1. `docker compose up -d`\n2. `./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'`\n3. Run collection (en orden). Se puede correr varias veces: el slug es único en cada corrida.\n\nLos eventos se ven en la consola de RabbitMQ (http://localhost:15672, guest/guest), exchange trianova.events: enlazá una cola a catalog.# para leerlos.",
+    "description": "Colección para probar catalog-service en local.\n\n1. `docker compose up -d` (incluye Keycloak; la colección pide el token sola)\n2. `./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'`\n3. Run collection (en orden). Se puede correr varias veces: el slug es único en cada corrida.\n\nLos eventos se ven en la consola de RabbitMQ (http://localhost:15672, guest/guest), exchange trianova.events: enlazá una cola a catalog.# para leerlos.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -40,6 +40,10 @@
     {
       "key": "agentETag",
       "value": ""
+    },
+    {
+      "key": "keycloakUrl",
+      "value": "http://localhost:8180"
     }
   ],
   "item": [
@@ -1347,9 +1351,112 @@
           ]
         }
       ]
+    },
+    {
+      "name": "Seguridad",
+      "item": [
+        {
+          "name": "Administrar sin token → 401",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/admin/agents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "agents"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401 UNAUTHENTICATED', () => {",
+                  "    pm.response.to.have.status(401);",
+                  "    pm.expect(pm.response.json().code).to.eql('UNAUTHENTICATED');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Administrar como cliente → 403",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/admin/agents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "agents"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('403 FORBIDDEN', () => {",
+                  "    pm.response.to.have.status(403);",
+                  "    pm.expect(pm.response.json().code).to.eql('FORBIDDEN');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ],
   "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Pide un token a Keycloak antes de cada petición de administración.",
+          "// 'sin token' en el nombre no envía nada; 'como cliente' usa el usuario sin rol ADMIN.",
+          "const name = pm.info.requestName;",
+          "if (!pm.request.url.toString().includes('/admin/') || name.includes('sin token')) {",
+          "    return;",
+          "}",
+          "const user = name.includes('como cliente') ? 'cliente' : 'admin';",
+          "pm.sendRequest({",
+          "    url: pm.variables.get('keycloakUrl') + '/realms/trianova/protocol/openid-connect/token',",
+          "    method: 'POST',",
+          "    header: { 'Content-Type': 'application/x-www-form-urlencoded' },",
+          "    body: { mode: 'urlencoded', urlencoded: [",
+          "        { key: 'grant_type', value: 'password' },",
+          "        { key: 'client_id', value: 'postman' },",
+          "        { key: 'username', value: user + '@trianova.test' },",
+          "        { key: 'password', value: user }",
+          "    ] }",
+          "}, (error, response) => {",
+          "    if (error || response.code !== 200) {",
+          "        console.error('No se pudo obtener el token; ¿está Keycloak encendido?', error || response.text());",
+          "        return;",
+          "    }",
+          "    pm.request.headers.upsert({ key: 'Authorization', value: 'Bearer ' + response.json().access_token });",
+          "});"
+        ]
+      }
+    },
     {
       "listen": "test",
       "script": {

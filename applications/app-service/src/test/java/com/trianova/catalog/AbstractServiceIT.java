@@ -2,7 +2,11 @@ package com.trianova.catalog;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.junit.jupiter.api.BeforeEach;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalManagementPort;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -25,6 +29,7 @@ import java.util.Map;
  */
 @Testcontainers(disabledWithoutDocker = true)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(TestTokens.class)
 abstract class AbstractServiceIT {
 
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
@@ -45,10 +50,26 @@ abstract class AbstractServiceIT {
         registry.add("spring.rabbitmq.username", RABBIT::getAdminUsername);
         registry.add("spring.rabbitmq.password", RABBIT::getAdminPassword);
         registry.add("app.events.relay.interval", () -> "200ms");
+        // No se consulta: TestTokens reemplaza la validación. Solo debe existir.
+        registry.add("spring.security.oauth2.resourceserver.jwt.issuer-uri", () -> "http://localhost/unused");
     }
 
     @Autowired
     protected WebTestClient client;
+
+    @LocalManagementPort
+    protected int managementPort;
+
+    /** El actuator (health, métricas) vive en el puerto de administración, sin token. */
+    protected WebTestClient management() {
+        return WebTestClient.bindToServer().baseUrl("http://localhost:" + managementPort).build();
+    }
+
+    /** Las pruebas administran el catálogo, así que envían un token de ADMIN por defecto. */
+    @BeforeEach
+    void authenticateAsAdmin() {
+        client = client.mutate().defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + TestTokens.ADMIN).build();
+    }
 
     /** Crea un agente en borrador y devuelve su id. El slug debe ser único en toda la ejecución. */
     protected String createAgent(String slug) {

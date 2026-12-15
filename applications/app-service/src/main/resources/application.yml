@@ -18,6 +18,12 @@ spring:
     url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:catalog}
     user: ${DB_USER}
     password: ${DB_PASSWORD}
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          # Emisor de confianza (realm de Keycloak). Obligatorio: sin él no se arranca.
+          issuer-uri: ${JWT_ISSUER_URI}
   rabbitmq:
     host: ${RABBIT_HOST:localhost}
     port: ${RABBIT_PORT:5672}
@@ -35,10 +41,14 @@ app:
       batch-size: 100
 
 management:
+  # El actuator vive en un puerto propio que no se expone a internet: así Prometheus
+  # lee las métricas sin token y el puerto de la API no las ofrece (bitácora, entrada 35).
+  server:
+    port: ${MANAGEMENT_PORT:8090}
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
   endpoint:
     health:
       probes:

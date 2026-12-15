@@ -9,7 +9,12 @@ import com.trianova.catalog.domain.plan.Plan;
 import com.trianova.catalog.domain.plan.Price;
 import com.trianova.catalog.usecase.plan.PlanUseCase;
 import com.trianova.catalog.usecase.plan.PublishedPlans;
+import com.trianova.catalog.web.security.SecurityConfig;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.Import;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.jwt.ReactiveJwtDecoder;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.reactive.WebFluxTest;
@@ -31,13 +36,24 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.security.test.web.reactive.server.SecurityMockServerConfigurers.mockJwt;
 
 /** Contrato HTTP de los endpoints de planes. El caso de uso está simulado. */
 @WebFluxTest(controllers = PlanController.class)
+@Import(SecurityConfig.class)
 class PlanControllerTest {
 
     @Autowired
     WebTestClient client;
+
+    @MockBean
+    ReactiveJwtDecoder jwtDecoder;
+
+    /** El contrato HTTP se prueba como administrador; las reglas de acceso, en SecurityRulesIT. */
+    @BeforeEach
+    void authenticateAsAdmin() {
+        client = client.mutateWith(mockJwt().authorities(new SimpleGrantedAuthority("ROLE_ADMIN")));
+    }
 
     @MockBean
     PlanUseCase planUseCase;

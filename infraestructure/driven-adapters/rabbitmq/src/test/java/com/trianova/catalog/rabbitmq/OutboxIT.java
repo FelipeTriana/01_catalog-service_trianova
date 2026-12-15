@@ -6,9 +6,12 @@ import com.trianova.catalog.domain.plan.BillingCycle;
 import com.trianova.catalog.domain.plan.event.PlanChanged;
 import com.trianova.catalog.domain.plan.event.PriceUpdated;
 import com.trianova.catalog.rabbitmq.outbox.OutboxEventPublisher;
+import com.trianova.catalog.rabbitmq.outbox.OutboxMetrics;
 import com.trianova.catalog.rabbitmq.outbox.OutboxRepository;
 import com.trianova.catalog.rabbitmq.relay.OutboxRelay;
 import com.trianova.catalog.rabbitmq.relay.RabbitEventSender;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.r2dbc.spi.ConnectionFactories;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -32,8 +35,11 @@ import reactor.test.StepVerifier;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -41,6 +47,7 @@ import java.util.concurrent.CompletableFuture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Recorrido completo del outbox contra PostgreSQL y RabbitMQ reales:
@@ -220,6 +227,101 @@ class OutboxIT {
                 .verify(Duration.ofSeconds(30));
 
         StepVerifier.create(outbox.findPending(100)).verifyComplete();
+    }
+
+    /**
+     * Métricas del outbox (bitácora, entrada 35): cuántos eventos esperan y cuánto lleva
+     * esperando el más viejo. La edad es la que delata un relay detenido.
+     */
+    @Test
+    void metricsReportHowManyEventsWaitAndTheAgeOfTheOldest() {
+        Instant now = Instant.now();
+        publisher.publish(planChanged("e-old", now.minusSeconds(120), PlanChanged.ChangeType.CREATED)).block();
+        publisher.publish(planChanged("e-new", now.minusSeconds(5), PlanChanged.ChangeType.UPDATED)).block();
+        MeterRegistry registry = new SimpleMeterRegistry();
+        OutboxMetrics metrics = new OutboxMetrics(outbox, registry, Clock.systemUTC());
+
+        metrics.refresh().block();
+
+        assertEquals(2.0, registry.get("outbox.pending").gauge().value());
+        double age = registry.get("outbox.oldest.pending.age").gauge().value();
+        assertTrue(age >= 120 && age < 180, "oldest pending age was " + age);
+
+        relay.publishPending().block();
+        metrics.refresh().block();
+
+        assertEquals(0.0, registry.get("outbox.pending").gauge().value());
+        assertEquals(0.0, registry.get("outbox.oldest.pending.age").gauge().value());
+    }
+
+    /**
+     * Un relay colgado no vuelve a refrescar las métricas. La edad del más viejo tiene que
+     * seguir subiendo igual: es justamente la señal de que el relay se detuvo.
+     */
+    @Test
+    void theOldestAgeKeepsRisingWhenNobodyRefreshes() {
+        Instant now = Instant.now();
+        publisher.publish(planChanged("e-stuck", now.minusSeconds(10), PlanChanged.ChangeType.CREATED)).block();
+        MutableClock clock = new MutableClock(now);
+        MeterRegistry registry = new SimpleMeterRegistry();
+        OutboxMetrics metrics = new OutboxMetrics(outbox, registry, clock);
+
+        metrics.refresh().block();
+        double before = registry.get("outbox.oldest.pending.age").gauge().value();
+        clock.advance(Duration.ofMinutes(10));
+
+        assertEquals(before + 600, registry.get("outbox.oldest.pending.age").gauge().value(), 1.0);
+    }
+
+    /**
+     * Un relay colgado o apagado no refresca nada. Las métricas tienen su propio
+     * temporizador: con la cola vacía al arrancar, un evento que nadie envía tiene que
+     * aparecer igual en outbox_pending.
+     */
+    @Test
+    void metricsRefreshOnTheirOwnEvenIfTheRelayNeverRuns() {
+        MeterRegistry registry = new SimpleMeterRegistry();
+        OutboxMetrics metrics = new OutboxMetrics(outbox, registry, Clock.systemUTC(), Duration.ofMillis(200));
+        metrics.start();
+        try {
+            publisher.publish(planChanged("e-unsent", Instant.now(), PlanChanged.ChangeType.CREATED)).block();
+            long deadline = System.currentTimeMillis() + 5_000;
+            while (registry.get("outbox.pending").gauge().value() < 1 && System.currentTimeMillis() < deadline) {
+                sleep(100);
+            }
+
+            assertEquals(1.0, registry.get("outbox.pending").gauge().value());
+        } finally {
+            metrics.stop();
+        }
+    }
+
+    /** Reloj de prueba que solo avanza cuando se le pide. */
+    private static final class MutableClock extends Clock {
+        private Instant instant;
+
+        MutableClock(Instant instant) {
+            this.instant = instant;
+        }
+
+        void advance(Duration duration) {
+            instant = instant.plus(duration);
+        }
+
+        @Override
+        public Instant instant() {
+            return instant;
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
     }
 
     private static void sleep(long millis) {

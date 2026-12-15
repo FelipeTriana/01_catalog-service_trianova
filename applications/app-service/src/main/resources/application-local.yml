@@ -2,6 +2,11 @@
 # ./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
 # Nunca activar este perfil en un entorno desplegado.
 spring:
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: http://localhost:8180/realms/trianova
   r2dbc:
     username: catalog
     password: catalog

@@ -1,8 +1,8 @@
 package com.trianova.catalog;
 
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.http.HttpStatus;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -43,14 +43,16 @@ class DatabaseReadinessIT {
         registry.add("spring.rabbitmq.username", RABBIT::getAdminUsername);
         registry.add("spring.rabbitmq.password", RABBIT::getAdminPassword);
         registry.add("app.events.relay.enabled", () -> "false");
+        registry.add("spring.security.oauth2.resourceserver.jwt.issuer-uri", () -> "http://localhost/unused");
     }
 
-    @Autowired
-    WebTestClient client;
+    @LocalManagementPort
+    int managementPort;
 
     @Test
     void withoutTheDatabaseTheInstanceIsNotReadyButStillAlive() {
-        WebTestClient patient = client.mutate().responseTimeout(Duration.ofSeconds(60)).build();
+        WebTestClient patient = WebTestClient.bindToServer().baseUrl("http://localhost:" + managementPort)
+                .responseTimeout(Duration.ofSeconds(60)).build();
         patient.get().uri("/actuator/health/readiness").exchange().expectStatus().isOk();
 
         POSTGRES.stop();

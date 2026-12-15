@@ -33,27 +33,34 @@ class RequiredCredentialsConfigTest {
 
     @Test
     void failsToStartWhenOnlyTheBrokerPasswordIsMissing() {
-        runner.withPropertyValues("DB_USER=u", "DB_PASSWORD=p", "RABBIT_USER=u")
+        runner.withPropertyValues("DB_USER=u", "DB_PASSWORD=p", "RABBIT_USER=u", "JWT_ISSUER_URI=http://issuer")
                 .run(context -> assertThat(context).getFailure().hasStackTraceContaining("RABBIT_PASSWORD"));
     }
 
     @Test
     void startsWithTheFourEnvironmentVariables() {
-        runner.withPropertyValues("DB_USER=u", "DB_PASSWORD=p", "RABBIT_USER=u", "RABBIT_PASSWORD=p")
+        runner.withPropertyValues("DB_USER=u", "DB_PASSWORD=p", "RABBIT_USER=u", "RABBIT_PASSWORD=p",
+                        "JWT_ISSUER_URI=http://issuer")
                 .run(context -> assertThat(context).hasNotFailed());
     }
 
     @Test
     void doesNotAskForBrokerVariablesWhenTheAddressUriCarriesTheCredentials() {
-        runner.withPropertyValues("DB_USER=u", "DB_PASSWORD=p",
+        runner.withPropertyValues("DB_USER=u", "DB_PASSWORD=p", "JWT_ISSUER_URI=http://issuer",
                         "spring.rabbitmq.addresses=amqp://user:secret@broker:5672")
                 .run(context -> assertThat(context).hasNotFailed());
     }
 
     @Test
     void stillAsksForBrokerVariablesWhenTheAddressHasNoCredentials() {
-        runner.withPropertyValues("DB_USER=u", "DB_PASSWORD=p", "spring.rabbitmq.addresses=broker:5672")
+        runner.withPropertyValues("DB_USER=u", "DB_PASSWORD=p", "JWT_ISSUER_URI=http://issuer", "spring.rabbitmq.addresses=broker:5672")
                 .run(context -> assertThat(context).getFailure().hasStackTraceContaining("RABBIT_USER"));
+    }
+
+    @Test
+    void failsToStartWithoutTheTokenIssuer() {
+        runner.withPropertyValues("DB_USER=u", "DB_PASSWORD=p", "RABBIT_USER=u", "RABBIT_PASSWORD=p")
+                .run(context -> assertThat(context).getFailure().hasStackTraceContaining("JWT_ISSUER_URI"));
     }
 
     @Test

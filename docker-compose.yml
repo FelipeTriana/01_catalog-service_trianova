@@ -27,5 +27,38 @@ services:
       interval: 10s
       retries: 10
 
+  # Servidor de identidad (login y tokens). Solo desarrollo: base en memoria del
+  # contenedor y claves de juguete. El realm se carga desde ./keycloak al crearlo.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.0
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - "127.0.0.1:8180:8080"   # consola web: http://localhost:8180 (admin/admin)
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+
+  # Observabilidad local: Prometheus lee las métricas de la app (puerto 8090) y
+  # Grafana las muestra con un panel ya armado. host.docker.internal lo resuelve
+  # Docker Desktop; en Linux hay que agregar extra_hosts con host-gateway.
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    ports:
+      - "127.0.0.1:3000:3000"   # http://localhost:3000 (admin/admin)
+    volumes:
+      - ./observability/grafana:/etc/grafana/provisioning:ro
+
 volumes:
   catalog-pg:

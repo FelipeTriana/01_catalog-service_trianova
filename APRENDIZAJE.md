@@ -38,6 +38,9 @@
 30. [Readiness y liveness: "estoy viva" no es "estoy lista"](#30-readiness-y-liveness-estoy-viva-no-es-estoy-lista)
 31. [Tope de espera de locks: `lockWaitTimeout` y `RESOURCE_BUSY`](#31-tope-de-espera-de-locks-lockwaittimeout-y-resource_busy)
 32. [Dockerfile y CI con GitHub Actions](#32-dockerfile-y-ci-con-github-actions)
+33. [Keycloak en local: realm, roles y tokens](#33-keycloak-en-local-realm-roles-y-tokens)
+34. [El servicio como *resource server*: validar y autorizar](#34-el-servicio-como-resource-server-validar-y-autorizar)
+35. [Métricas con Micrometer, Prometheus y Grafana](#35-métricas-con-micrometer-prometheus-y-grafana)
 
 ---
 
@@ -296,7 +299,7 @@ static void r2dbcProps(DynamicPropertyRegistry registry) {
 1. @Container (static)    → Docker levanta postgres:16-alpine
 2. @DynamicPropertySource → Spring apunta a ese contenedor
 3. @BeforeAll migrate()   → Flyway crea las tablas
-4. @Test x4               → corren las pruebas
+4. @Test (cada uno)       → corren las pruebas
 5. (fin de la clase)      → Testcontainers destruye el contenedor
 ```
 
@@ -346,7 +349,7 @@ static void migrate() {
 
 **En la aplicación** nadie llama a Flyway a mano: Spring Boot lo ejecuta al arrancar el
 `app-service`, sobre JDBC (`spring.flyway.url`), porque Flyway no funciona con R2DBC.
-Aplica V1 y V2 (módulo r2dbc-repository) y V3 (módulo rabbitmq), que comparten la
+Aplica V1, V2 y V4 (módulo r2dbc-repository) y V3 (módulo rabbitmq), que comparten la
 carpeta `classpath:db/migration`. El tráfico normal sigue por R2DBC.
 
 ---
@@ -367,12 +370,18 @@ multi-tabla y necesita orquestación propia.
 
 ```java
 public Mono<Plan> save(Plan plan) {
-    return upsertRoot(dataFrom(plan))   // 1. raíz
-            .then(replacePrices(plan))  // 2. borrar e insertar precios
-            .then(replaceFeatures(plan))// 3. borrar e insertar features
-            .thenReturn(plan);
+    Mono<Plan> write = upsertRoot(dataFrom(plan))              // 1. raíz
+            .flatMap(root -> replacePrices(plan)               // 2. borrar e insertar precios
+                    .then(replaceFeatures(plan))               // 3. borrar e insertar features
+                    .thenReturn(plan.toBuilder().version(root.getVersion()).build()));
+    return LockTimeouts.asResourceBusy(write)
+            .onErrorMap(OptimisticLockingFailureException.class,
+                    e -> BusinessException.Type.CONCURRENT_MODIFICATION.build());
 }
 ```
+
+Devuelve el plan con la versión nueva que asignó la base (entrada 26) y traduce los
+errores de bloqueo a errores de dominio (entradas 26 y 31).
 
 **¿Por qué "borrar e insertar" y no actualizar fila por fila?** Porque `Price` y
 `Feature` son **value objects sin identidad propia** en el dominio. No nos importa
@@ -588,7 +597,8 @@ JSON / DTO (PriceRequest)  ──PlanDtoMapper──▶  Price (dominio)  ──
   `@NotNull`). Si fallan, el caso de uso **ni se llama**.
 - El monto viaja como **texto** en las respuestas (`"59900.00"`) para que ningún
   cliente lo lea como `double` y pierda precisión.
-- `formatAmount` usa los decimales de la moneda **sin redondear nunca**: la base
+- El formato lo define el dominio (`Money.toPlainAmount`), el mismo que viaja en los
+  eventos; `formatAmount` solo lo usa. Respeta los decimales de la moneda **sin redondear nunca**: la base
   devuelve `59900.0000` y sale `"59900.00"`; `0.0050` sale `"0.005"`, no `"0.01"`.
 
 ---
@@ -780,8 +790,10 @@ public <T> Mono<T> inTransaction(Mono<T> work) {
 - **La transacción envuelve el caso de uso completo**, no solo el `save`. Quien sabe
   que "cambio + evento" es una unidad es el caso de uso. `PlanRepositoryAdapter.save`
   no abre su propia transacción: se une a la del caso de uso.
-- **Solo donde hay más de una escritura:** todas las operaciones de `PlanUseCase`
-  (guardan y emiten) y `deleteAgent`. Un `save` único sin evento ya es atómico.
+- **Solo donde hace falta:** todas las operaciones de escritura de `PlanUseCase`
+  (guardan y emiten) y `deleteAgent`. Además, `publishAgent` y `restoreAgent` corren en
+  una transacción para sostener el bloqueo del agente (entrada 27). Un `save` único sin
+  evento ni bloqueo ya es atómico.
 - **RabbitMQ queda fuera.** Un rollback de PostgreSQL no puede "desenviar" un
   mensaje. Por eso el caso de uso solo escribe en el outbox, que está en la misma
   base, y el relay envía después (entrada 24).
@@ -1014,11 +1026,15 @@ Mono<Agent> findByIdForUpdate(String id);
 Mono<AgentData> findByIdForUpdate(String id);
 
 // PlanUseCase.archivePlan, dentro de inTransaction
-agentGateway.findByIdForUpdate(plan.getAgentId())
-        .filter(Agent::isPublished)
-        .flatMap(agent -> planGateway.findPublishedByAgentId(agent.getId())
-                .any(other -> !other.getId().equals(plan.getId())))
-        .defaultIfEmpty(true);
+findExisting(id)
+        .map(Plan::archive)                                    // valida el estado sin bloquear
+        .flatMap(seen -> agentGateway.findByIdForUpdate(seen.getAgentId())
+                .map(Agent::isPublished)
+                .defaultIfEmpty(false))
+        .flatMap(agentPublished -> findExisting(id)            // vuelve a leer el plan con el bloqueo tomado
+                .flatMap(plan -> keepsAPublishedPlanWithout(plan, agentPublished)
+                        .flatMap(keeps -> keeps ? saveAndEmit(plan.archive(), ARCHIVED)
+                                                : error(AGENT_HAS_NO_PUBLISHED_PLAN))));
 
 // AgentUseCase.publishAgent y restoreAgent: ahora en transacción y con el mismo bloqueo
 transactions.inTransaction(agentGateway.findByIdForUpdate(id)
@@ -1110,7 +1126,8 @@ Relay B: lee e1 pendiente -> lo envía otra vez
 RabbitMQ: dos mensajes con el mismo messageId; en outbox, una sola fila
 ```
 
-**Cómo se reproduce:** a mano, con dos instancias (puertos 8080 y 8081), un trigger que
+**Cómo se reproduce:** a mano, con dos instancias (API en 8080 y 8081; administración en
+8090 y 8091, con `SERVER_PORT` y `MANAGEMENT_PORT`), un trigger que
 demora 5 s el `UPDATE` de `outbox` y una cola de prueba enlazada a `trianova.events` con
 `#`. En automático, en `OutboxIT.twoRelaysRunningAtOnceSendEachEventOnlyOnce`: dos
 `OutboxRelay` sobre la misma base, el segundo 300 ms después, y se verifica que llegue
@@ -1155,7 +1172,7 @@ public Mono<Long> publishPending() {
     return Mono.defer(() -> {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         return outbox.tryAcquireRelayLock()
-                .flatMap(acquired -> acquired ? sendBatch(failure) : Mono.just(0L))
+                .flatMap(acquired -> Boolean.TRUE.equals(acquired) ? sendBatch(failure) : Mono.just(0L))
                 .as(transactions::transactional)
                 .flatMap(sent -> failure.get() == null ? Mono.just(sent) : Mono.error(failure.get()));
     });
@@ -1258,9 +1275,18 @@ sin definir.
 ```java
 @Bean
 static BeanFactoryPostProcessor requireCredentials(Environment environment) {
-    return beanFactory -> REQUIRED.forEach(environment::getRequiredProperty);
+    return beanFactory -> {
+        DATABASE.forEach(environment::getRequiredProperty);
+        environment.getRequiredProperty(ISSUER);
+        if (!brokerCredentialsInAddress(environment)) {
+            BROKER.forEach(environment::getRequiredProperty);
+        }
+    };
 }
 ```
+
+**También se exige el emisor de tokens** (`issuer-uri`, entrada 34): sin él no se puede
+validar ningún JWT.
 
 El arranque falla con `Could not resolve placeholder 'DB_USER' in value "${DB_USER}"`.
 
@@ -1275,8 +1301,8 @@ El arranque falla con `Could not resolve placeholder 'DB_USER' in value "${DB_US
 - **El test quita las variables del sistema operativo.** `ApplicationContextRunner` lee el
   entorno real: con `DB_USER` definido en la máquina o en CI, el resultado cambiaría.
 
-**Desarrollo local:** las credenciales de `docker-compose` viven en
-`application-local.yml` y hay que pedirlas a propósito:
+**Desarrollo local:** las credenciales de `docker-compose` y el emisor de Keycloak local
+(puerto 8180) viven en `application-local.yml`, y hay que pedirlas a propósito:
 
 ```bash
 ./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
@@ -1453,3 +1479,147 @@ Docker más nuevos) y un paso del pipeline falla si alguna prueba quedó saltada
   despliega. Aquí hay CI y publicación de la imagen; el despliegue aún no.
 - *¿Por qué etiquetar con el SHA y no solo `latest`?* `latest` cambia; el SHA permite saber
   qué hay desplegado y volver atrás.
+
+---
+
+## 33. Keycloak en local: realm, roles y tokens
+
+**Idea central:** el catálogo **no hace login**. Un servidor de identidad (Keycloak)
+comprueba quién es el usuario y entrega un **token** firmado; los servicios solo lo
+validan y deciden según el rol.
+
+```
+Cliente -> Keycloak: usuario y contraseña -> token (JWT firmado con su clave privada)
+Cliente -> catalog-service: petición + token -> verifica la firma y el rol
+```
+
+| Concepto | Qué es | Aquí |
+|---|---|---|
+| Realm | Espacio aislado de usuarios y aplicaciones | `trianova` |
+| Client | Aplicación que pide tokens | `postman` |
+| Role | Permiso | `ADMIN` |
+| JWT | Token con datos (`claims`) y firma | los roles van en `realm_access.roles` |
+
+La configuración vive en `keycloak/trianova-realm.json` y se importa al crear el
+contenedor (`start-dev --import-realm`). Lo que se cambie en la consola web se pierde al
+recrearlo. Un usuario sin roles recibe un token **sin** el claim `realm_access`.
+
+**Flujo directo solo para pruebas.** El cliente `postman` envía usuario y contraseña a
+Keycloak (*password grant*). En una aplicación real no: el usuario escribe la contraseña
+en la pantalla de Keycloak (*authorization code* con PKCE) y la aplicación nunca la ve.
+Las claves del archivo son de juguete y solo sirven en local.
+
+**Preguntas de entrevista:**
+
+- *¿Autenticación o autorización?* Autenticar es probar quién eres (Keycloak); autorizar es
+  decidir qué puedes hacer (cada servicio).
+- *¿Cómo valida un servicio un JWT sin preguntar a Keycloak en cada petición?* Con la clave
+  pública del emisor (endpoint JWKS): verifica la firma localmente.
+- *¿Por qué los tokens duran poco (aquí, 5 minutos)?* Porque no se pueden revocar
+  fácilmente; si se filtra uno, sirve por poco tiempo.
+- *¿Por qué se desaconseja el password grant?* La aplicación ve la contraseña y no permite
+  login social ni segundo factor de forma normal.
+
+---
+
+## 34. El servicio como *resource server*: validar y autorizar
+
+**Antes:** cualquiera podía crear, publicar o borrar con `/api/v1/admin/**`.
+
+**Ahora:** el servicio valida el JWT que emite Keycloak (entrada 33) y decide por rol.
+
+```
+Petición + token -> ¿firma válida, emisor correcto, no expirado?  no -> 401
+                 -> ¿la ruta exige un rol que el token no tiene?  sí -> 403
+                 -> controlador
+```
+
+- **No pregunta a Keycloak en cada petición:** descarga la clave pública del emisor
+  (`issuer-uri`) y verifica la firma localmente. Por eso arranca aunque Keycloak esté
+  apagado; lo necesita al validar el primer token.
+- **Roles de Keycloak:** vienen en `realm_access.roles` y hay que convertirlos en
+  autoridades `ROLE_*`; sin ese conversor, `hasRole("ADMIN")` nunca se cumple.
+- **CSRF desactivado:** protege sesiones basadas en cookies; aquí no hay cookies.
+- **401 frente a 403:** 401 es "no sé quién eres"; 403, "sé quién eres y no puedes".
+- **Errores:** mismo formato RFC 7807 con `code` (`UNAUTHENTICATED`, `FORBIDDEN`).
+
+**Pruebas sin Keycloak:** las de integración reemplazan el `ReactiveJwtDecoder` con dos
+tokens fijos (`TestTokens`); las de controladores usan `mockJwt()`. Las reglas se prueban
+en `SecurityRulesIT`.
+
+**Pendiente:** no se comprueba la audiencia (`aud`): cualquier token del realm es válido
+como identidad. Para administrar sigue haciendo falta el rol.
+
+**Preguntas de entrevista:**
+
+- *¿Qué es un resource server?* Un servicio que protege recursos validando tokens que
+  emitió otro.
+- *¿Qué es JWKS?* El endpoint donde el emisor publica sus claves públicas.
+- *¿Por qué validar en cada servicio si ya hay un gateway?* *Zero trust*: la red interna
+  no se considera segura y el servicio necesita el rol para decidir.
+- *¿Por qué no se puede revocar un JWT fácilmente?* Se valida sin consultar al emisor; por
+  eso duran poco.
+
+---
+
+## 35. Métricas con Micrometer, Prometheus y Grafana
+
+**Problema:** el cuelgue del relay de la entrada 28 no dejaba ningún error en el log. Sin
+números, nadie se habría enterado hasta que un cliente reclamara.
+
+```
+catalog-service ──/actuator/prometheus──▶ Prometheus ──▶ Grafana
+   Micrometer           (puerto 8090)        guarda        gráficas
+```
+
+| Pieza | Rol |
+|---|---|
+| Micrometer | Mide dentro de la app; Spring Boot ya registra peticiones, memoria, conexiones |
+| Prometheus | Pide las métricas cada 15 s (*pull*) y guarda la serie temporal |
+| Grafana | Consulta Prometheus y dibuja |
+
+**Métricas propias del outbox:**
+
+- `outbox_pending`: eventos sin enviar.
+- `outbox_oldest_pending_age_seconds`: la clave. Un relay detenido no produce errores, pero
+  esta edad sube sin parar. Es la métrica que habría delatado el bug.
+- `outbox_relay_failures_total`: vueltas del relay que fallaron.
+
+**Gauge en una app reactiva:** Prometheus lee un *gauge* de forma síncrona. Consultar la
+base en ese momento bloquearía un hilo del event loop. Por eso el valor vive en memoria
+(`AtomicLong`) y un temporizador propio de `OutboxMetrics` lo refresca cada 15 s con un
+`COUNT` y un `MIN(created_at)`, sin depender del relay.
+
+**El error que encontró la revisión:** la primera versión guardaba la **edad** ya calculada.
+Si el relay se colgaba, nadie la refrescaba y quedaba congelada: justo lo contrario de lo
+que se buscaba. Ahora se guarda el **instante** del evento más viejo y la edad se calcula
+cuando Prometheus la lee. Calcular una resta no bloquea, así que puede hacerse ahí.
+
+**Y el segundo, de la revisión de 4 lentes:** el refresco seguía dependiendo del relay. Si el
+último refresco vio la cola vacía y el relay se colgaba en la vuelta siguiente, nadie
+volvía a consultar: pendientes en 0 y "todo sano". Ahora las métricas tienen su **propio
+temporizador**, con un tiempo límite por consulta. Lección: lo que vigila a un componente
+no puede depender de que ese componente funcione.
+
+**Puerto de administración:** el actuator se movió al 8090, que no se expone a internet.
+Prometheus no sabe pedir tokens a Keycloak, y así las métricas no quedan públicas en el
+8080. Dos detalles:
+
+- En WebFlux, las reglas de seguridad **también** se aplican en ese puerto: hubo que dejar
+  pasar `/actuator/prometheus` de forma explícita.
+- Si alguien configurara los dos puertos iguales, las métricas quedarían públicas en la API.
+  `ManagementPortGuard` detiene el arranque en ese caso.
+
+**Trampa de las pruebas:** Spring Boot desactiva la exportación de métricas en las pruebas;
+`MetricsIT` la activa con `@AutoConfigureObservability`.
+
+**Preguntas de entrevista:**
+
+- *¿Pull o push?* Prometheus tira (*pull*) de cada servicio; si un servicio deja de
+  responder, eso mismo ya es una señal.
+- *¿Counter o gauge?* Un contador solo sube (fallos totales); un gauge sube y baja
+  (pendientes ahora).
+- *¿Por qué medir la edad y no solo la cantidad?* Con poco tráfico, pocos pendientes pueden
+  esconder un relay detenido; la edad no.
+- *¿Por qué no publicar las métricas en el puerto público?* Revelan rutas, volumen y
+  detalles internos útiles para un atacante.

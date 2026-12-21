@@ -39,6 +39,7 @@ public class AgentRepositoryAdapter
         return Mono.just(data.getVersion() == null);
     }
 
+    //Si tras 5 segundos no consigue el lock responde RESOURCE_BUSY: LockTimeouts.asResourceBusy
     @Override
     public Mono<Agent> findByIdForUpdate(String id) {
         return LockTimeouts.asResourceBusy(mapOne(repository.findByIdForUpdate(id)));

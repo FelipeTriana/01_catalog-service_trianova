@@ -7,6 +7,9 @@ Construido con **arquitectura hexagonal** (estructura multi-módulo por capas), 
 y **Java 21**. La especificación técnica completa está en
 `../Catalog-Service-Especificacion-Tecnica.pdf`.
 
+> Para estudiar el proyecto en orden, empieza por [HOJA-DE-RUTA-ESTUDIO.md](HOJA-DE-RUTA-ESTUDIO.md); la
+> bitácora [APRENDIZAJE.md](APRENDIZAJE.md) explica cada decisión.
+
 ## Requisitos
 
 - Un JDK para correr Gradle (vale JDK 17+).
@@ -52,6 +55,10 @@ Configuración:
 | `app.events.relay.interval` | `2s` | Espera entre lotes del relay. |
 | `app.events.relay.batch-size` | `100` | Eventos por lote. |
 | `app.events.relay.enabled` | `true` | Apaga el relay (p. ej. en una instancia solo HTTP). |
+| `app.events.outbox.retention` | `7d` | Cuánto se conservan los eventos ya publicados. |
+| `app.events.outbox.cleanup-interval` | `1h` | Cada cuánto se limpia el outbox. |
+| `app.events.outbox.cleanup-batch-size` | `1000` | Filas borradas por lote. |
+| `app.events.metrics.refresh-interval` | `15s` | Cada cuánto se refrescan las métricas del outbox. |
 
 **Regla de oro:** las dependencias apuntan siempre hacia adentro (hacia el dominio).
 
@@ -80,7 +87,7 @@ la respuesta es 409 `RESOURCE_BUSY`: reintentar.
 # Infraestructura local: PostgreSQL 16 y RabbitMQ (consola en http://localhost:15672, guest/guest)
 docker compose up -d
 
-# Arranca en http://localhost:8080; Flyway aplica V1..V4 al iniciar.
+# Arranca en http://localhost:8080; Flyway aplica V1..V5 al iniciar.
 # El perfil local usa las credenciales de docker-compose; solo para tu máquina.
 ./gradlew :applications-app-service:bootRun --args='--spring.profiles.active=local'
 
@@ -194,4 +201,16 @@ en cada push a `develop` o `main` y en los PR a `main`; solo desde `main` la pub
 - [x] Operación: la base forma parte de *readiness*.
 - [x] Operación: tope de 5 s a la espera de locks.
 - [x] Entrega: Dockerfile y CI en GitHub Actions (el despliegue está pendiente).
+- [x] Datos: un registro borrado no resucita al guardarse una copia vieja; el outbox se limpia solo.
+- [x] Arquitectura: reglas del hexágono comprobadas por un test (ArchUnit).
+
+## Decisiones diferidas
+
+| Tema | Por qué se deja |
+|---|---|
+| Audiencia (`aud`) del token | Importa cuando haya más de un servicio o cliente |
+| CORS | Hace falta cuando exista un frontend en un navegador |
+| Apagado ordenado | Mejora de despliegue; los datos ya son consistentes |
+| Dónde desplegar | Pendiente de decidir (con ARM si es Oracle) |
+| Cobro, suscripciones y facturación | Otros servicios del diseño (Customer, Order, Payment...) |
 - [x] Operación: métricas en Prometheus y panel en Grafana (el outbox incluido).

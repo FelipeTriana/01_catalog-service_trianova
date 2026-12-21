@@ -165,6 +165,24 @@ class PlanRepositoryAdapterIT {
                 .verifyComplete();
     }
 
+    /**
+     * Un plan leído antes de que otro administrador lo borrara no debe "resucitar" al
+     * guardarse (bitácora, entrada 36): el guardado falla como conflicto.
+     */
+    @Test
+    void savingACopyOfADeletedPlanFailsInsteadOfBringingItBack() {
+        PlanRepositoryAdapter adapter = adapter();
+        Plan saved = adapter.save(plan("ghost-p1", "ghost-agent-1", PublicationStatus.DRAFT,
+                List.of(price("29.00", "USD", BillingCycle.MONTHLY)))).block();
+        adapter.deleteById("ghost-p1").block();
+
+        StepVerifier.create(adapter.save(saved.toBuilder().name("Late edit").build()))
+                .expectErrorMatches(e -> e instanceof BusinessException be
+                        && be.getType() == BusinessException.Type.CONCURRENT_MODIFICATION)
+                .verify();
+        StepVerifier.create(adapter.findById("ghost-p1")).verifyComplete();
+    }
+
     @Test
     void findByAgentIdReturnsAllPlansOfAgent() {
         PlanRepositoryAdapter adapter = adapter();

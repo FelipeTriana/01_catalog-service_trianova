@@ -92,12 +92,13 @@ public class PlanRepositoryAdapter implements PlanGateway {
 
     // --- Orquestación de guardado (multi-tabla) ---
 
-    /** Igual que AdapterOperations: @Id asignado por el dominio => existsById decide INSERT/UPDATE. */
+    /**
+     * @Id asignado por el dominio: R2DBC no sabe si es INSERT o UPDATE. Un plan nuevo no
+     * trae versión; uno que ya existió sí. Si ese ya no está (alguien lo borró), el UPDATE
+     * no encuentra fila y falla como conflicto, en lugar de volver a crearlo.
+     */
     private Mono<PlanData> upsertRoot(PlanData data) {
-        return planRepository.existsById(data.getId())
-                .flatMap(exists -> Boolean.TRUE.equals(exists)
-                        ? template.update(data)
-                        : template.insert(data));
+        return data.getVersion() == null ? template.insert(data) : template.update(data);
     }
 
     /** Borra los precios actuales del plan y vuelve a insertar el conjunto vigente. */

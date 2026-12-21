@@ -44,11 +44,21 @@ public abstract class AdapterOperations<E, D, I, R extends ReactiveCrudRepositor
      */
     public Mono<E> save(E entity) {
         D data = toData.apply(entity);
-        return repository.existsById(idOf.apply(data))
-                .flatMap(exists -> Boolean.TRUE.equals(exists)
-                        ? template.update(data)
-                        : template.insert(data))
+        return isNew(data)
+                .flatMap(isNew -> Boolean.TRUE.equals(isNew)
+                        ? template.insert(data)
+                        : template.update(data))
                 .map(toEntity);
+    }
+
+    /**
+     * Por defecto se consulta si la fila existe. Un adaptador cuya entidad lleva versión
+     * (@Version) debe sobrescribirlo: "nueva" es la que no trae versión. Así una copia leída
+     * antes de que la borraran falla al guardarse en lugar de volver a crear la fila
+     * (bitácora, entrada 36).
+     */
+    protected Mono<Boolean> isNew(D data) {
+        return repository.existsById(idOf.apply(data)).map(exists -> !exists);
     }
 
     public Mono<E> findById(I id) {

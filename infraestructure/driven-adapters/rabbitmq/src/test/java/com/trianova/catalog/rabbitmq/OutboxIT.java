@@ -5,6 +5,7 @@ import com.trianova.catalog.domain.common.Money;
 import com.trianova.catalog.domain.plan.BillingCycle;
 import com.trianova.catalog.domain.plan.event.PlanChanged;
 import com.trianova.catalog.domain.plan.event.PriceUpdated;
+import com.trianova.catalog.rabbitmq.outbox.OutboxCleaner;
 import com.trianova.catalog.rabbitmq.outbox.OutboxEventPublisher;
 import com.trianova.catalog.rabbitmq.outbox.OutboxMetrics;
 import com.trianova.catalog.rabbitmq.outbox.OutboxRepository;
@@ -294,6 +295,70 @@ class OutboxIT {
         } finally {
             metrics.stop();
         }
+    }
+
+    /**
+     * Retención (bitácora, entrada 36): solo se borran los eventos YA publicados y con más
+     * antigüedad que el plazo. Un pendiente, por viejo que sea, es un evento que aún hay
+     * que enviar y no se toca nunca.
+     */
+    @Test
+    void cleanerDeletesOnlyOldPublishedEvents() {
+        Instant now = Instant.now();
+        publisher.publish(planChanged("e-old-published", now.minus(Duration.ofDays(30)), PlanChanged.ChangeType.CREATED)).block();
+        publisher.publish(planChanged("e-recent-published", now.minus(Duration.ofDays(1)), PlanChanged.ChangeType.UPDATED)).block();
+        publisher.publish(planChanged("e-old-pending", now.minus(Duration.ofDays(30)), PlanChanged.ChangeType.ARCHIVED)).block();
+        markPublishedAt("e-old-published", now.minus(Duration.ofDays(30)));
+        markPublishedAt("e-recent-published", now.minus(Duration.ofDays(1)));
+
+        StepVerifier.create(new OutboxCleaner(outbox, Duration.ofDays(7), 1000).cleanOnce())
+                .expectNext(1L)
+                .verifyComplete();
+
+        assertEquals(List.of("e-old-pending"), pendingIds());
+        assertEquals(List.of("e-old-pending", "e-recent-published"), allIds());
+    }
+
+    @Test
+    void cleanerWorksThroughSeveralBatches() {
+        Instant old = Instant.now().minus(Duration.ofDays(30));
+        for (int i = 0; i < 5; i++) {
+            publisher.publish(planChanged("e-batch-" + i, old.plusSeconds(i), PlanChanged.ChangeType.UPDATED)).block();
+            markPublishedAt("e-batch-" + i, old);
+        }
+
+        StepVerifier.create(new OutboxCleaner(outbox, Duration.ofDays(7), 2).cleanOnce())
+                .expectNext(5L)
+                .verifyComplete();
+
+        assertEquals(List.of(), allIds());
+    }
+
+    @Test
+    void cleanerWithAZeroBatchSizeStillTerminates() {
+        Instant old = Instant.now().minus(Duration.ofDays(30));
+        publisher.publish(planChanged("e-zero", old, PlanChanged.ChangeType.UPDATED)).block();
+        markPublishedAt("e-zero", old);
+
+        StepVerifier.create(new OutboxCleaner(outbox, Duration.ofDays(7), 0).cleanOnce())
+                .expectNext(1L)
+                .expectComplete()
+                .verify(Duration.ofSeconds(10));
+    }
+
+    private void markPublishedAt(String id, Instant at) {
+        template.getDatabaseClient().sql("UPDATE outbox SET published_at = :at WHERE id = :id")
+                .bind("at", at).bind("id", id).then().block();
+    }
+
+    private List<String> pendingIds() {
+        return template.getDatabaseClient().sql("SELECT id FROM outbox WHERE published_at IS NULL ORDER BY id")
+                .map(row -> row.get("id", String.class)).all().collectList().block();
+    }
+
+    private List<String> allIds() {
+        return template.getDatabaseClient().sql("SELECT id FROM outbox ORDER BY id")
+                .map(row -> row.get("id", String.class)).all().collectList().block();
     }
 
     /** Reloj de prueba que solo avanza cuando se le pide. */

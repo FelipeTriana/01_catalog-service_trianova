@@ -36,7 +36,7 @@ dependencies {
     runtimeOnly    'io.micrometer:micrometer-registry-prometheus'
 
     // Flyway migra al arrancar sobre JDBC (R2DBC no sirve para DDL de Flyway).
-    // Toma V1, V2 y V4 de r2dbc-repository y V3 de rabbitmq: todas en classpath:db/migration.
+    // Toma V1, V2 y V4 de r2dbc-repository y V3 y V5 de rabbitmq: todas en classpath:db/migration.
     implementation 'org.flywaydb:flyway-core'
     implementation 'org.flywaydb:flyway-database-postgresql'
     runtimeOnly    'org.postgresql:postgresql'
@@ -52,4 +52,6 @@ dependencies {
     testImplementation 'org.springframework.boot:spring-boot-starter-data-r2dbc'
     // Tokens de prueba en las pruebas de integración (sin Keycloak).
     testImplementation 'org.springframework.boot:spring-boot-starter-oauth2-resource-server'
+    // Reglas de arquitectura hexagonal como test.
+    testImplementation 'com.tngtech.archunit:archunit-junit5:1.5.1'
 }

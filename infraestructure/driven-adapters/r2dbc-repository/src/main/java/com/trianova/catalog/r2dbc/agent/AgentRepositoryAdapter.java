@@ -33,6 +33,13 @@ public class AgentRepositoryAdapter
         return super.findById(id);
     }
 
+    /** Un agente nuevo no trae versión; uno que ya existió sí, y solo puede actualizarse. */
+    @Override
+    protected Mono<Boolean> isNew(AgentData data) {
+        return Mono.just(data.getVersion() == null);
+    }
+
+    //Si tras 5 segundos no consigue el lock responde RESOURCE_BUSY: LockTimeouts.asResourceBusy
     @Override
     public Mono<Agent> findByIdForUpdate(String id) {
         return LockTimeouts.asResourceBusy(mapOne(repository.findByIdForUpdate(id)));

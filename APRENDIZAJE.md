@@ -41,6 +41,7 @@
 33. [Keycloak en local: realm, roles y tokens](#33-keycloak-en-local-realm-roles-y-tokens)
 34. [El servicio como *resource server*: validar y autorizar](#34-el-servicio-como-resource-server-validar-y-autorizar)
 35. [Métricas con Micrometer, Prometheus y Grafana](#35-métricas-con-micrometer-prometheus-y-grafana)
+36. [Cierre del servicio: la versión decide INSERT o UPDATE, retención del outbox y arquitectura como test](#36-cierre-del-servicio-la-versión-decide-insert-o-update-retención-del-outbox-y-arquitectura-como-test)
 
 ---
 
@@ -349,7 +350,7 @@ static void migrate() {
 
 **En la aplicación** nadie llama a Flyway a mano: Spring Boot lo ejecuta al arrancar el
 `app-service`, sobre JDBC (`spring.flyway.url`), porque Flyway no funciona con R2DBC.
-Aplica V1, V2 y V4 (módulo r2dbc-repository) y V3 (módulo rabbitmq), que comparten la
+Aplica V1, V2 y V4 (módulo r2dbc-repository) y V3 y V5 (módulo rabbitmq), que comparten la
 carpeta `classpath:db/migration`. El tráfico normal sigue por R2DBC.
 
 ---
@@ -364,7 +365,7 @@ multi-tabla y necesita orquestación propia.
 
 **Al guardar (`save`):** se DESARMA el agregado y se persiste pieza por pieza:
 
-1. *Upsert* de la raíz (mismo truco que Agent: `existsById` → `insert`/`update`).
+1. *Upsert* de la raíz: sin versión se inserta; con versión se actualiza (entrada 36).
 2. Los hijos (precios, features) se guardan con estrategia **"borrar e insertar"**:
    `deleteByPlanId(...)` y luego insertar el conjunto vigente.
 
@@ -578,8 +579,9 @@ INSERT INTO plans (...) VALUES (...)
 ON CONFLICT (id) DO UPDATE SET ...;
 ```
 
-**Pendiente (decidido dejarlo para el final):** reemplazar el check-then-act por
-`ON CONFLICT` en Plan y Agent, con una prueba de concurrencia.
+**Resuelto de otra forma (entrada 36):** se reemplazó la consulta previa por la versión del
+registro. La carrera de dos inserciones del mismo id ya fallaba bien (una choca con la clave
+primaria); lo grave era el registro borrado que resucitaba, que `ON CONFLICT` no evita.
 
 ---
 
@@ -1623,3 +1625,108 @@ Prometheus no sabe pedir tokens a Keycloak, y así las métricas no quedan públ
   esconder un relay detenido; la edad no.
 - *¿Por qué no publicar las métricas en el puerto público?* Revelan rutas, volumen y
   detalles internos útiles para un atacante.
+
+---
+
+## 36. Cierre del servicio: la versión decide INSERT o UPDATE, retención del outbox y arquitectura como test
+
+### 1. El registro que "resucita"
+
+**Bug:** un administrador abre un plan para editarlo; otro lo borra; el primero guarda. El
+guardado hacía `existsById` -> la fila ya no existe -> `INSERT`: el plan **vuelve a aparecer**
+con los datos viejos y sin que nadie lo note. Pasaba con planes y con agentes.
+
+```
+A lee el plan (versión 0)      B borra el plan      A guarda su copia
+                                                     antes: existsById = false -> INSERT  (resucita)
+                                                     ahora: tiene versión -> UPDATE ... WHERE version = 0
+                                                            no encuentra fila -> 409 CONCURRENT_MODIFICATION
+```
+
+**Solución:** la versión (`@Version`, entrada 26) dice si el registro es nuevo. Un registro
+**nuevo** no trae versión y se inserta; uno que **ya existió** trae su versión y solo puede
+actualizarse. Si la fila ya no está, el `UPDATE ... WHERE version = ?` no toca nada y Spring lo
+convierte en `OptimisticLockingFailureException`, que el adaptador traduce a
+`CONCURRENT_MODIFICATION`.
+
+- `AdapterOperations.save` llama a `isNew(data)`. Por defecto sigue consultando si existe, para
+  los adaptadores sin versión; `AgentRepositoryAdapter` lo sobrescribe (`version == null`).
+- `PlanRepositoryAdapter.upsertRoot` aplica la misma regla.
+- Un `INSERT` con un id que ya existe falla por la clave primaria en lugar de pisar la fila.
+
+**Por qué no `ON CONFLICT`:** la entrada 19 proponía `INSERT ... ON CONFLICT DO UPDATE`.
+Resuelve la carrera de dos inserciones, pero **seguiría resucitando** la fila borrada, porque un
+upsert siempre termina escribiendo. El problema real no era la atomicidad de la consulta sino
+no saber si el registro había existido antes: eso lo dice la versión.
+
+### 2. Retención del outbox
+
+**Problema:** cada cambio deja una fila en `outbox` y nunca se borraba. La tabla crece sin
+límite, y el índice de pendientes (parcial) no ayuda a las filas publicadas.
+
+`OutboxCleaner` borra las filas **ya publicadas** con más de 7 días (`app.events.outbox.retention`),
+en lotes de 1.000 (`cleanup-batch-size`), cada hora (`cleanup-interval`).
+
+```sql
+DELETE FROM outbox WHERE id IN (
+    SELECT id FROM outbox
+    WHERE published_at IS NOT NULL AND published_at < :cutoff
+    ORDER BY published_at LIMIT :limit)
+```
+
+- **Subconsulta con `LIMIT`:** `DELETE` de PostgreSQL no admite `LIMIT` directamente.
+- **Nunca borra un pendiente**, por viejo que sea: sigue esperando su envío (lo prueba un test).
+- **Índice parcial** `idx_outbox_published` (migración V5): sin él, cada lote recorre la tabla
+  completa. Cuesta una escritura extra al marcar un evento como publicado.
+- **Lotes:** una sola sentencia sobre millones de filas mantendría bloqueadas muchas filas y
+  generaría mucho trabajo de una vez.
+- **Sin lock:** borrar lo mismo dos veces no tiene efecto, así que varias instancias pueden
+  limpiar a la vez.
+- Mismo patrón que las métricas: un temporizador propio (`SmartLifecycle`), independiente del relay.
+
+### 3. La arquitectura como test (ArchUnit)
+
+`ArchitectureTest` falla si alguien rompe las reglas del hexágono:
+
+| Regla | Qué protege |
+|---|---|
+| El dominio y los casos de uso no dependen de Spring, R2DBC ni Jakarta | El negocio es Java puro |
+| El dominio no conoce casos de uso ni adaptadores | Las dependencias apuntan hacia adentro |
+| Web, persistencia y mensajería no se conocen entre sí | Cada adaptador se puede cambiar sin tocar los demás |
+
+**Hallazgo honesto:** hoy la estructura de módulos de Gradle ya impide esas dependencias (el
+módulo del dominio ni siquiera tiene Spring en su classpath). Un test que nunca falla no
+demuestra nada, así que se comprobó con una mutación: dándole Spring al módulo del dominio y
+anotando una clase, la regla falla. ArchUnit protege contra el día en que alguien **agregue** esa
+dependencia al `build.gradle`.
+
+### 4. Ajustes menores
+
+- `ManagementPortGuard` distingue "puerto sin definir" de "puerto igual al de la API", con un mensaje para cada caso.
+- El panel de errores 5xx excluye el actuator, igual que el de peticiones.
+- `OutboxRelaySchedulerTest`: una vuelta con error se cuenta y el bucle sigue.
+- `LockTimeoutIT` cubre también publicar un plan y borrar un agente.
+
+### 5. Qué queda diferido, a propósito
+
+| Pendiente | Por qué se deja |
+|---|---|
+| Comprobar la audiencia (`aud`) del token | Solo importa cuando haya más de un servicio o cliente |
+| CORS | Hace falta cuando exista un frontend en un navegador |
+| Apagado ordenado | Decisión tomada: los datos ya son consistentes; es una mejora de despliegue |
+| Health en el puerto de la API | Decisión tomada: se mantiene en el puerto de administración |
+| Dónde desplegar | Depende del presupuesto y de la primera venta |
+
+**Preguntas de entrevista:**
+
+- *¿Cómo sabe un repositorio si debe insertar o actualizar cuando el id lo asigna el dominio?*
+  Con un dato que lo diga: la versión, un indicador `isNew` o una consulta previa (que es
+  vulnerable a carreras).
+- *¿Por qué `ON CONFLICT DO UPDATE` no resuelve la fila que resucita?* Porque un upsert
+  siempre escribe: no distingue "nunca existió" de "existió y la borraron".
+- *¿Por qué borrar por lotes y no todo de una vez?* Para no bloquear muchas filas ni saturar
+  el registro de transacciones, y para poder interrumpir sin perder lo avanzado.
+- *¿Qué ganas con ArchUnit si Gradle ya separa los módulos?* Protege contra cambios de
+  configuración y cubre reglas que el compilador no ve (qué paquete puede usar a cuál).
+- *¿Cómo compruebas que un test de arquitectura funciona?* Introduciendo la violación a
+  propósito y viendo que falla.

@@ -14,6 +14,7 @@ import java.math.BigDecimal;
  * Entidad de datos del value object Price, mapeada a la tabla prices.
  * El id es una llave subrogada: Price no tiene identidad en el dominio, así que
  * se genera al persistir y no se expone al dominio.
+ * OJO: Spring Data R2DBC no modela relaciones: no tiene @ManyToOne ni @OneToMany como JPA. Para él, planId es un texto más.
  */
 @Data
 @Builder

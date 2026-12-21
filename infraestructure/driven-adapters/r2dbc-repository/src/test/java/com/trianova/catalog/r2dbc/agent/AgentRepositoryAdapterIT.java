@@ -99,6 +99,19 @@ class AgentRepositoryAdapterIT {
     }
 
     @Test
+    void savingACopyOfADeletedAgentFailsInsteadOfBringingItBack() {
+        AgentRepositoryAdapter adapter = adapter();
+        Agent saved = adapter.save(draft("ghost-a1", "ghost-slug-1")).block();
+        adapter.deleteById("ghost-a1").block();
+
+        StepVerifier.create(adapter.save(saved.toBuilder().name("Late edit").build()))
+                .expectErrorMatches(e -> e instanceof BusinessException be
+                        && be.getType() == BusinessException.Type.CONCURRENT_MODIFICATION)
+                .verify();
+        StepVerifier.create(adapter.findById("ghost-a1")).verifyComplete();
+    }
+
+    @Test
     void findBySlugReturnsIt() {
         AgentRepositoryAdapter adapter = adapter();
 

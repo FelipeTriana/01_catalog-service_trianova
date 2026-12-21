@@ -19,13 +19,13 @@ class ManagementPortGuardTest {
     @Test
     void refusesToStartWhenTheActuatorWouldShareTheApiPort() {
         runner.withPropertyValues("server.port=8080", "management.server.port=8080")
-                .run(context -> assertThat(context).getFailure().hasStackTraceContaining("MANAGEMENT_PORT"));
+                .run(context -> assertThat(context).getFailure().hasStackTraceContaining("must differ from the API port"));
     }
 
     @Test
     void refusesToStartWithoutAManagementPort() {
         runner.withPropertyValues("server.port=8080")
-                .run(context -> assertThat(context).getFailure().hasStackTraceContaining("MANAGEMENT_PORT"));
+                .run(context -> assertThat(context).getFailure().hasStackTraceContaining("management.server.port is not set"));
     }
 
     @Test

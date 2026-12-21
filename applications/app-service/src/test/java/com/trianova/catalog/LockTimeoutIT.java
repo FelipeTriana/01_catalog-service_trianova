@@ -43,12 +43,38 @@ class LockTimeoutIT extends AbstractServiceIT {
                 .exchange()));
     }
 
+    /** Los UPDATE de planes (publicar, editar, archivar) también esperan la fila y también se cortan. */
+    @Test
+    void publishingAPlanLockedByAnotherTransactionGivesUpWithResourceBusy() throws SQLException {
+        String planId = createPlanWithMonthlyPrice(createAgent("lock-timeout-plan-agent"), 59_900);
+
+        whileAnotherTransactionHolds("plans", planId, patient -> assertResourceBusy(patient
+                .post().uri("/api/v1/admin/plans/{id}/publish", planId)
+                .exchange()));
+    }
+
+    @Test
+    void deletingAnAgentLockedByAnotherTransactionGivesUpWithResourceBusy() throws SQLException {
+        String agentId = createAgent("lock-timeout-delete");
+
+        whileAnotherTransactionHolds(agentId, patient -> assertResourceBusy(patient
+                .delete().uri("/api/v1/admin/agents/{id}", agentId)
+                .exchange()));
+    }
+
     private void whileAnotherTransactionHolds(String agentId, Consumer<WebTestClient> request) throws SQLException {
+        whileAnotherTransactionHolds("agents", agentId, request);
+    }
+
+    /** Otra conexión toma la fila (table es siempre una constante del test, nunca entrada de usuario). */
+    private void whileAnotherTransactionHolds(String table, String id, Consumer<WebTestClient> request)
+            throws SQLException {
         try (Connection other = DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
             other.setAutoCommit(false);
-            try (PreparedStatement lock = other.prepareStatement("SELECT id FROM agents WHERE id = ? FOR UPDATE")) {
-                lock.setString(1, agentId);
+            try (PreparedStatement lock = other.prepareStatement(
+                    "SELECT id FROM " + table + " WHERE id = ? FOR UPDATE")) {
+                lock.setString(1, id);
                 lock.executeQuery();
                 request.accept(client.mutate().responseTimeout(Duration.ofSeconds(15)).build());
             } finally {

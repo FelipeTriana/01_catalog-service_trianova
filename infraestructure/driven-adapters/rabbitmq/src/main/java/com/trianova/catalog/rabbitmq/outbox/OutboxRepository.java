@@ -79,6 +79,21 @@ public class OutboxRepository {
                 .all();
     }
 
+    /** Borra hasta limit eventos ya publicados antes de cutoff; devuelve cuántos borró. */
+    public Mono<Long> deletePublishedBefore(Instant cutoff, int limit) {
+        return db.sql("""
+                        DELETE FROM outbox
+                        WHERE id IN (
+                            SELECT id FROM outbox
+                            WHERE published_at IS NOT NULL AND published_at < :cutoff
+                            ORDER BY published_at
+                            LIMIT :limit)
+                        """)
+                .bind("cutoff", cutoff)
+                .bind("limit", limit)
+                .fetch().rowsUpdated();
+    }
+
     public Mono<Void> markPublished(String id) {
         return db.sql("UPDATE outbox SET published_at = :now WHERE id = :id")
                 .bind("now", Instant.now())

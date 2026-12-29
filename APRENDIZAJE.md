@@ -42,6 +42,7 @@
 34. [El servicio como *resource server*: validar y autorizar](#34-el-servicio-como-resource-server-validar-y-autorizar)
 35. [Métricas con Micrometer, Prometheus y Grafana](#35-métricas-con-micrometer-prometheus-y-grafana)
 36. [Cierre del servicio: la versión decide INSERT o UPDATE, retención del outbox y arquitectura como test](#36-cierre-del-servicio-la-versión-decide-insert-o-update-retención-del-outbox-y-arquitectura-como-test)
+37. [Procesos en segundo plano del outbox: `SmartLifecycle`, el cleaner y cuánto cuesta el polling](#37-procesos-en-segundo-plano-del-outbox-smartlifecycle-el-cleaner-y-cuánto-cuesta-el-polling)
 
 ---
 
@@ -1730,3 +1731,177 @@ dependencia al `build.gradle`.
   configuración y cubre reglas que el compilador no ve (qué paquete puede usar a cuál).
 - *¿Cómo compruebas que un test de arquitectura funciona?* Introduciendo la violación a
   propósito y viendo que falla.
+
+---
+
+## 37. Procesos en segundo plano del outbox: `SmartLifecycle`, el cleaner y cuánto cuesta el polling
+
+El módulo `rabbitmq` tiene tres procesos que viven mientras viva la aplicación y que nadie
+dispara desde una petición HTTP. Esta entrada explica cómo se mantienen vivos, qué decide el
+cleaner y si el costo del outbox se justifica.
+
+### 1. `SmartLifecycle`: arranque y apagado ordenados
+
+Es una interfaz de Spring: llama a `start()` cuando el contexto termina de levantar y a
+`stop()` cuando se cierra.
+
+```java
+public interface SmartLifecycle {
+    void start();
+    void stop();
+    boolean isRunning();                              // Spring solo llama a stop() si es true
+    default boolean isAutoStartup() { return true; }  // false: Spring ni llama a start()
+    default int getPhase() { return DEFAULT_PHASE; }
+}
+```
+
+Lo usan tres clases, todas con el mismo patrón: `start()` crea una suscripción de Reactor y
+la guarda en un `Disposable`; `stop()` la cancela.
+
+| Clase | Qué mantiene vivo | Configuración |
+|---|---|---|
+| `OutboxRelayScheduler` | Bucle que envía a RabbitMQ | `app.events.relay.interval` (2s), `app.events.relay.enabled` |
+| `OutboxMetrics` | Refresco de métricas | `app.events.metrics.refresh-interval` (15s) |
+| `OutboxCleaner` | Borrado de eventos publicados viejos | `app.events.outbox.cleanup-interval` (1h) |
+
+```java
+@Override
+public void start() {
+    loop = Mono.defer(relay::publishPending)
+            .onErrorResume(error -> { metrics.relayFailed(); LOG.warn(...); return Mono.empty(); })
+            .then(Mono.delay(interval))     // espera después de terminar la vuelta
+            .repeat()
+            .subscribe();                   // aquí recién arranca; devuelve el Disposable
+}
+
+@Override
+public void stop() { if (loop != null) loop.dispose(); loop = null; }
+```
+
+- `subscribe()` devuelve un `Disposable`: es la única forma de cancelar lo que se arrancó. Por
+  eso se guarda en un campo `volatile` (`start()` y `stop()` pueden correr en hilos distintos).
+- `isAutoStartup()` es el interruptor: con `app.events.relay.enabled=false` Spring no llama a
+  `start()`. Así los tests y las instancias que solo atienden HTTP no levantan el relay.
+- Métricas y cleaner usan `Flux.interval(Duration.ZERO, intervalo)` con `onBackpressureDrop()` y
+  `concatMap`: disparan **por reloj**, sin solaparse si una vuelta se atrasa. El relay, en cambio,
+  espera el intervalo **después** de terminar cada vuelta.
+
+| Alternativa | Por qué no |
+|---|---|
+| `@Scheduled` | Pensado para hilos bloqueantes; aquí todo es reactivo |
+| `@PostConstruct` | Arranca antes de tiempo y no tiene gancho de apagado |
+| `CommandLineRunner` | Solo arranque, sin `stop()`, y corre una vez |
+
+**Límite conocido:** `stop()` solo cancela la suscripción; no espera a que termine la vuelta en
+curso. Si el relay estaba enviando, la transacción hace *rollback* y lo no marcado se reintenta
+al arrancar (el consumidor deduplica por `eventId`). Es seguro, pero no es un apagado ordenado;
+eso quedó diferido (entrada 36).
+
+### 2. El cleaner: dos números distintos y una condición
+
+| Propiedad | Valor | Responde a |
+|---|---|---|
+| `retention` | 7 días | ¿Qué tan viejo debe ser un evento publicado para borrarlo? |
+| `cleanup-interval` | 1 hora | ¿Cada cuánto se despierta el cleaner a revisar? |
+
+La hora **no** significa "borrar lo de hace una hora": solo es la frecuencia de revisión. Lo que
+se borra lo decide la retención.
+
+Ninguno de los dos valores está en `application.yml`: viven como valor por defecto en las
+anotaciones `@Value` de `OutboxCleaner` (`${app.events.outbox.cleanup-interval:1h}`). Se
+pueden sobrescribir agregando la propiedad al yml. Como usa `Flux.interval(Duration.ZERO, ...)`,
+hace una limpieza inmediata al arrancar y después una por hora.
+
+La decisión de qué borrar está en un solo SQL (`OutboxRepository.deletePublishedBefore`):
+
+```sql
+DELETE FROM outbox
+WHERE id IN (
+    SELECT id FROM outbox
+    WHERE published_at IS NOT NULL      -- ya se envió
+      AND published_at < :cutoff        -- y se envió hace más de la retención
+    ORDER BY published_at
+    LIMIT :limit)                       -- lote de 1.000
+```
+
+con `cutoff = Instant.now().minus(retention)`. Se deben cumplir las dos condiciones:
+
+| Fila | `published_at` | ¿Se borra? |
+|---|---|---|
+| Pendiente, de hace 30 días | `NULL` | No, nunca: sigue esperando su envío |
+| Publicada hace 2 días | hace 2 días | No, es más nueva que el corte |
+| Publicada hace 9 días | hace 9 días | Sí |
+
+- Se compara contra `published_at`, **no** contra `created_at`: lo que cuenta es cuándo salió.
+- Un pendiente jamás se toca, aunque RabbitMQ lleve semanas caído.
+- `cleanOnce()` repite lotes hasta que uno borra menos que `batchSize`: así no se bloquean miles
+  de filas en una sola operación.
+- Los 7 días son una decisión de negocio, no una regla técnica. Una fila publicada ya cumplió su
+  función; se conserva un tiempo para diagnosticar ("no me llegó el evento X"), para reenviar
+  manualmente y para tener margen ante fallos de fin de semana.
+
+### 3. ¿Es costoso el polling? ¿Vale la pena el outbox?
+
+El relay despierta cada 2 s: unas 43.200 vueltas al día por instancia. Aun así, el costo de una
+vuelta vacía es de milisegundos, porque los índices parciales (`idx_outbox_pending`,
+`idx_outbox_published`) solo contienen las filas relevantes: en estado normal casi no hay
+pendientes y el índice está casi vacío.
+
+| Proceso | Frecuencia | Costo |
+|---|---|---|
+| Relay | cada 2 s | Bajo si no hay nada pendiente; abre una transacción y toma una conexión del pool unos ms |
+| Métricas | cada 15 s | Bajo (`COUNT` y `MIN` sobre el índice parcial) |
+| Cleaner | cada 1 h | Bajo; sube solo con un backlog grande |
+
+El costo real del outbox no es CPU sino **complejidad** (10 clases, un advisory lock, una
+transacción con `onErrorResume` y sus tests). La pregunta correcta no es "¿cambia seguido?"
+sino "¿qué pasa si se pierde un evento?":
+
+| Enfoque | Si RabbitMQ cae o la app muere justo después del commit |
+|---|---|
+| Publicar directo tras el commit | El precio cambió en la base, el evento se perdió y nadie se entera |
+| Outbox | El evento queda guardado y sale cuando RabbitMQ vuelve |
+
+Que los precios cambien poco **empeora** el caso del publicado directo: un fallo que ocurre una
+vez al año es el que nadie detecta, y el consumidor queda con un precio viejo indefinidamente.
+
+**Contrapeso honesto:** hoy no existe ningún consumidor. El outbox es una garantía para un
+servicio de la fase 2 que todavía no está construido, y eso es construir con anticipación.
+
+**Decisión tomada:** se conserva el outbox y **no se cambia nada por ahora**. La palanca
+disponible, sin tocar código, es subir `app.events.relay.interval` (p. ej. a 30 s: 2.880 vueltas
+al día y hasta 30 s de latencia, irrelevante si los precios cambian pocas veces al año). Una
+mejora mayor sería disparar el relay tras cada commit y dejar el polling lento solo de respaldo;
+a escala mayor, CDC (Debezium) evita el polling, a cambio de operar un componente más.
+
+**Medición pendiente:** las métricas actuales no miden el costo del relay (solo pendientes, edad
+del más viejo y fallos). Para medirlo haría falta un `Timer` alrededor de `publishPending()`.
+
+### 4. Qué eventos emite el servicio
+
+Solo hay dos tipos y ambos son de **planes**:
+
+| Evento | Cuándo |
+|---|---|
+| `PriceUpdated` | Cambia el precio de un plan (`PlanUseCase.changePrice`) |
+| `PlanChanged` | Un plan se crea, edita, publica, archiva, restaura o elimina |
+
+El agente no emite eventos propios: cambiar su nombre o descripción no genera nada. La única
+excepción indirecta es eliminar un agente, que emite un `PlanChanged DELETED` por cada uno de
+sus planes (`AgentUseCase`). El precio vive en el plan, no en el agente. Archivar un agente no
+emite nada.
+
+**Preguntas de entrevista:**
+
+- *¿Por qué `SmartLifecycle` y no `@PostConstruct` para un bucle en segundo plano?* Porque
+  ofrece arranque y apagado ordenados; con `@PostConstruct` no hay gancho de apagado y el
+  proceso quedaría huérfano.
+- *¿Para qué sirve `isRunning()`?* Spring solo llama a `stop()` si devuelve `true`; evita
+  detener algo que nunca arrancó.
+- *¿Qué diferencia hay entre `retention` y `cleanup-interval`?* La primera decide qué se borra
+  (edad desde la publicación); la segunda, cada cuánto se revisa.
+- *¿Por qué el cleaner compara con `published_at` y no con `created_at`?* Porque importa cuándo
+  salió el evento, no cuándo se generó.
+- *Si los datos cambian poco, ¿sobra el outbox?* No: la frecuencia no cambia el riesgo de
+  perder un evento, y un fallo raro es el más difícil de detectar. Lo que sí se puede ajustar
+  es el intervalo de polling.
